@@ -3956,21 +3956,29 @@ class MusicService :
                     Timber.tag(TAG).w("No loudness data available from YouTube for video: $mediaId")
                 }
 
-                database.query {
-                    upsert(
-                        FormatEntity(
-                            id = mediaId,
-                            itag = format.itag,
-                            mimeType = format.mimeType.split(";")[0],
-                            codecs = format.mimeType.split("codecs=")[1].removeSurrounding("\""),
-                            bitrate = format.bitrate,
-                            sampleRate = format.audioSampleRate,
-                            contentLength = format.contentLength!!,
-                            loudnessDb = loudnessDb,
-                            perceptualLoudnessDb = perceptualLoudnessDb,
-                            playbackUrl = nonNullPlayback.playbackTracking?.videostatsPlaybackUrl?.baseUrl,
-                        ),
-                    )
+                // contentLength 없는 포맷(yt-dlp 폴백이 고른 포맷, OTF성 스트림 등)에서
+                // !! 강제 언랩으로 앱이 죽던 문제 — 이 경우 FormatEntity 저장만 생략하고
+                // 재생은 계속한다 (라우드니스 정규화만 해당 곡에서 기본값으로 동작).
+                val formatContentLength = format.contentLength
+                if (formatContentLength != null) {
+                    database.query {
+                        upsert(
+                            FormatEntity(
+                                id = mediaId,
+                                itag = format.itag,
+                                mimeType = format.mimeType.split(";")[0],
+                                codecs = format.mimeType.split("codecs=")[1].removeSurrounding("\""),
+                                bitrate = format.bitrate,
+                                sampleRate = format.audioSampleRate,
+                                contentLength = formatContentLength,
+                                loudnessDb = loudnessDb,
+                                perceptualLoudnessDb = perceptualLoudnessDb,
+                                playbackUrl = nonNullPlayback.playbackTracking?.videostatsPlaybackUrl?.baseUrl,
+                            ),
+                        )
+                    }
+                } else {
+                    Timber.tag(TAG).w("contentLength 없는 포맷 — FormatEntity 저장 생략 (itag=${format.itag}, $mediaId)")
                 }
                 recoverSongDeduped(mediaId, nonNullPlayback)
 
