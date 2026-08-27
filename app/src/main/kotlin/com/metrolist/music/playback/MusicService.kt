@@ -1732,6 +1732,9 @@ class MusicService :
      * Safe to call frequently (e.g. on every dataSpec resolution) since it no longer
      * has any side effect tied to caching completeness.
      */
+    // 관련 곡 수집 전역 스로틀 (recoverSong 참조)
+    private val lastRelatedFetchMs = java.util.concurrent.atomic.AtomicLong(0)
+
     private suspend fun recoverSong(
         mediaId: String,
         playbackData: YTPlayerUtils.PlaybackData? = null,
@@ -1775,6 +1778,16 @@ class MusicService :
         }
 
         if (!database.hasRelatedSongs(mediaId)) {
+            // 관련 곡 수집(next+related, 요청 2회)은 홈 '빠른 선곡' 추천용일 뿐 재생 필수가
+            // 아니다. 곡마다 즉시 쏘면 곡당 innertube 요청이 3개 이상으로 늘어 YouTube 봇
+            // 플래그 임계선을 건드린다(2026-08 두 차례 재발). 전역 10분당 1곡으로 제한.
+            val now = System.currentTimeMillis()
+            val last = lastRelatedFetchMs.get()
+            if (now - last < RELATED_FETCH_MIN_INTERVAL_MS ||
+                !lastRelatedFetchMs.compareAndSet(last, now)
+            ) {
+                return
+            }
             val relatedEndpoint =
                 YouTube.next(WatchEndpoint(videoId = mediaId)).getOrNull()?.relatedEndpoint
                     ?: return
@@ -5056,6 +5069,9 @@ class MusicService :
         const val PERSISTENT_PLAYER_STATE_FILE = "persistent_player_state.data"
         const val MAX_CONSECUTIVE_ERR = 5
         const val MAX_RETRY_COUNT = 10
+
+        // 관련 곡(빠른 선곡용) 수집 최소 간격 — 곡당 요청 수 절감 (봇 플래그 예방)
+        const val RELATED_FETCH_MIN_INTERVAL_MS = 10 * 60 * 1000L
 
         private const val MAX_GAIN_MB = 300 // Maximum gain in millibels (3 dB)
         private const val MIN_GAIN_MB = -1500 // Minimum gain in millibels (-15 dB)
