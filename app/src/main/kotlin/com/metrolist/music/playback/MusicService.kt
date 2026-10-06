@@ -521,8 +521,10 @@ class MusicService :
     private var retryCount = 0
     private var initialBufferRecoveryJob: Job? = null
     // 스트림 해석 중인 곡과 마지막 해석이 끝난 시각(초기 버퍼 정체 판정에서 해석 시간을 빼기 위해)
-    @Volatile
-    private var resolvingStreamMediaId: String? = null
+    private class StreamResolveMark(val mediaId: String)
+    // 해석마다 새 표식을 둔다. 곡을 넘기면 이전 곡의 해석이 늦게 끝날 수 있는데, 그 finally 가 현재 곡의
+    // 표식을 지우지 않도록 자기 표식일 때만 해제한다.
+    private val resolvingStreamMark = java.util.concurrent.atomic.AtomicReference<StreamResolveMark?>(null)
     @Volatile
     private var streamResolvedAtMs = 0L
     private var initialBufferRecoveryAttemptedMediaId: String? = null
@@ -1885,7 +1887,7 @@ class MusicService :
         }
     }
 
-    private fun skipOnError() {
+    private fun skipOnError(resume: Boolean = true) {
         /**
          * Auto skip to the next media item on error.
          *
@@ -1898,7 +1900,8 @@ class MusicService :
         if (consecutivePlaybackErr <= MAX_CONSECUTIVE_ERR && nextWindowIndex != C.INDEX_UNSET) {
             player.seekTo(nextWindowIndex, C.TIME_UNSET)
             player.prepare()
-            if (castConnectionHandler?.isCasting?.value != true) {
+            // 일시정지 상태로 복원·준비하다 실패한 곡을 넘길 때는 재생하지 않는다(시동 걸 때 저절로 재생 방지)
+            if (resume && castConnectionHandler?.isCasting?.value != true) {
                 player.play()
             }
             return
@@ -3157,7 +3160,7 @@ class MusicService :
             scope.launch {
                 delay(INITIAL_BUFFER_RECOVERY_DELAY_MS)
                 // 아직 해석 중이거나 해석이 끝난 지 정체 기준 시간이 안 됐으면 더 기다린다
-                while (resolvingStreamMediaId == mediaId ||
+                while (resolvingStreamMark.get()?.mediaId == mediaId ||
                     android.os.SystemClock.elapsedRealtime() - streamResolvedAtMs < INITIAL_BUFFER_RECOVERY_DELAY_MS
                 ) {
                     if (player.playbackState != Player.STATE_BUFFERING || player.currentMediaItem?.mediaId != mediaId) {
@@ -3504,7 +3507,8 @@ class MusicService :
         ) {
             Timber.tag(TAG).w("Song $mediaId has no ranged audio format (OTF only), skipping without retry")
             markSongAsFailed(mediaId)
-            handleFinalFailure()
+            // 다음 곡이 자기 자신이면(곡 하나 + 전체 반복) 넘겨도 같은 곡을 다시 해석하므로 멈춘다
+            if (player.nextMediaItemIndex == player.currentMediaItemIndex) stopOnError() else handleFinalFailure()
             return
         }
 
@@ -3933,7 +3937,7 @@ class MusicService :
 
         if (autoSkipOnError || (autoplay && canAdvance)) {
             Timber.tag(TAG).d("All recovery attempts exhausted, auto-skipping to next track")
-            skipOnError()
+            skipOnError(resume = player.playWhenReady)
         } else {
             Timber.tag(TAG).d("All recovery attempts exhausted, stopping playback")
             stopOnError()
@@ -4324,7 +4328,8 @@ class MusicService :
                 Timber.tag(TAG).i("BYPASSING CACHE for $mediaId due to quality change")
             }
 
-            resolvingStreamMediaId = mediaId
+            val resolveMark = StreamResolveMark(mediaId)
+            resolvingStreamMark.set(resolveMark)
             try {
                 // ── 스킵 안정화 대기 (봇 플래그 예방) ──────────────────────────
                 // 수동 스킵/선곡 직후에는 /player 해석을 바로 쏘지 않고 잠깐 기다린다.
@@ -4468,8 +4473,9 @@ class MusicService :
                 }
             } finally {
                 // 초기 버퍼 정체 감시는 해석이 끝난 뒤부터 시간을 잰다(yt-dlp 폴백 등으로 해석이 길어도 정체로 오판하지 않게)
-                resolvingStreamMediaId = null
-                streamResolvedAtMs = android.os.SystemClock.elapsedRealtime()
+                if (resolvingStreamMark.compareAndSet(resolveMark, null)) {
+                    streamResolvedAtMs = android.os.SystemClock.elapsedRealtime()
+                }
             }
         }
     }
