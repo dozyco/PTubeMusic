@@ -111,14 +111,15 @@ object YtdlpStreamExtractor {
             if (cookieFile != null) {
                 req.addOption("--cookies", cookieFile.absolutePath)
             }
-            req.addOption("--extractor-args", "youtube:player_client=web_music")
+            // yt-dlp 는 같은 extractor(youtube)의 --extractor-args 를 뒤의 값으로 덮어쓰므로 한 번에 넘긴다
+            // (따로 넘기면 player_client=web_music 이 사라져 774 를 시도조차 하지 않았다)
+            req.addOption("--extractor-args", "youtube:player_client=web_music;skip=hls,dash,translated_subs")
             val formatStr = if (itag != null) "$itag/bestaudio" else "bestaudio"
             req.addOption("-f", formatStr)
             req.addOption("--no-playlist")
             req.addOption("--no-check-formats")
             req.addOption("--cache-dir", cacheDirPath)
             req.addOption("--no-write-comments")
-            req.addOption("--extractor-args", "youtube:skip=hls,dash,translated_subs")
             req.addOption("-v")
 
             Timber.tag(TAG).d("yt-dlp 추출 시작: videoId=$videoId, itag=$itag")

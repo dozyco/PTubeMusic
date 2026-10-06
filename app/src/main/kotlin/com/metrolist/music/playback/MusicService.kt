@@ -3515,7 +3515,7 @@ class MusicService :
                 // 영상 곡에서 흔한 "Source error"(파싱/디코딩 실패). 403 복구와 동일하게
                 // WEB_REMIX 실패 표시 후 폴백 클라이언트/포맷으로 재해석해 되살린다.
                 Timber.tag(TAG).d("Parsing/decoding error (Source error) detected, re-resolving with fallback client")
-                handleExpiredUrlError(mediaId)
+                handleExpiredUrlError(mediaId, failedStreamClient)
                 return
             }
 

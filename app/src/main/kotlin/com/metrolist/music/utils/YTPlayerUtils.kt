@@ -731,6 +731,10 @@ object YTPlayerUtils {
         videoId: String,
         playlistId: String? = null,
     ): Result<PlayerResponse> {
+        // 봇 챌린지 쿨다운 중에는 메타데이터용 인증 /player 도 보내지 않는다(재생 경로와 같은 규칙)
+        if (botChallengeUntilMs.get() > System.currentTimeMillis()) {
+            return Result.failure(IllegalStateException("bot challenge cooldown"))
+        }
         Timber.tag(logTag).d("Fetching metadata player response for videoId: $videoId using MAIN_CLIENT: ${MAIN_CLIENT.clientName}")
         val signatureTimestamp = getSignatureTimestampOrNull(videoId)
         val sessionId = YouTube.visitorData?.takeIf { YouTube.isValidVisitorData(it) }
@@ -771,18 +775,20 @@ object YTPlayerUtils {
 
         val format = when (audioQuality) {
             AudioQuality.VERY_HIGH -> {
+                // 품질 등급 → 코덱(opus 우선) → bitrate 순. Premium 의 774(opus)와 141(AAC)은 둘 다
+                // HIGH 라서, bitrate 만 보면 곡에 따라 141 이 774 를 이길 수 있다.
                 audioCapableFormats.maxWithOrNull(
-                    compareBy<PlayerResponse.StreamingData.Format> { it.bitrate }
-                        .thenBy { format ->
-                            when (format.audioQuality) {
-                                "AUDIO_QUALITY_HIGH" -> 3
-                                "AUDIO_QUALITY_MEDIUM" -> 2
-                                "AUDIO_QUALITY_LOW" -> 1
-                                else -> 0
-                            }
+                    compareBy<PlayerResponse.StreamingData.Format> { format ->
+                        when (format.audioQuality) {
+                            "AUDIO_QUALITY_HIGH" -> 3
+                            "AUDIO_QUALITY_MEDIUM" -> 2
+                            "AUDIO_QUALITY_LOW" -> 1
+                            else -> 0
                         }
-                        .thenBy { it.audioChannels ?: 2 }
+                    }
                         .thenBy { scoreCodec(it.mimeType) }
+                        .thenBy { it.bitrate }
+                        .thenBy { it.audioChannels ?: 2 }
                 )
             }
 

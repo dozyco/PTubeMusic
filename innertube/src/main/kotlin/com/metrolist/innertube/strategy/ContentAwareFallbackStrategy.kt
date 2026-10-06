@@ -26,10 +26,10 @@ class ContentAwareFallbackStrategy {
             YouTubeClient.WEB_CREATOR,
         )
 
+        // ANDROID_VR 계열은 2026-08-17 이후 모든 오디오 itag 가 1 MiB 뒤 CDN 403 이라(yt-dlp #17461,
+        // InnerTubeX 카탈로그 실측) 재생 30초쯤에서 끊기는 폴백이 되므로 기본 목록에서 뺀다.
         val defaultClients = listOf(
             YouTubeClient.VISIONOS,
-            YouTubeClient.ANDROID_VR_1_65_10,
-            YouTubeClient.ANDROID_VR_1_43_32,
             YouTubeClient.WEB_REMIX,
             YouTubeClient.TVHTML5,
             YouTubeClient.TVHTML5_SIMPLY,
