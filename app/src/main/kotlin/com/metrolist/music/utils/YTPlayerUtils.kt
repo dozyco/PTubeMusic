@@ -130,6 +130,19 @@ object YTPlayerUtils {
         }.onFailure { Timber.tag(TAG).w(it, "PoToken prewarm skipped: ${it.message}") }
     }
 
+    /**
+     * 이 곡은 조각 단위(OTF) 오디오만 있고 범위 요청으로 받을 수 있는 포맷이 없다(새로 올라와 아직 처리 중인
+     * 영상 등). 다시 해석해도 결과가 같으므로 재시도하지 말고 건너뛰어야 한다.
+     */
+    class NoPlayableFormatException(videoId: String) : Exception("No ranged audio format (OTF only) for $videoId")
+
+    private fun isOtfOnly(response: PlayerResponse): Boolean {
+        val streaming = response.streamingData ?: return false
+        val audio = streaming.adaptiveFormats.filter { it.isAudio }
+        val muxed = streaming.formats.orEmpty().filter { it.contentLength != null && it.mimeType.contains("mp4a") }
+        return audio.isNotEmpty() && audio.all { it.contentLength == null } && muxed.isEmpty()
+    }
+
     data class PlaybackData(
         val audioConfig: PlayerResponse.PlayerConfig.AudioConfig?,
         val videoDetails: PlayerResponse.VideoDetails?,
@@ -374,8 +387,12 @@ object YTPlayerUtils {
                     && client == MAIN_CLIENT   // MAIN_CLIENT(WEB_REMIX) 시도일 때만 (v13.6.1 루프 구조 대응)
                 ) {
                     val isHighFormat = format.itag == 774 || format.audioQuality == "AUDIO_QUALITY_HIGH"
-                    // 일반 경로가 실패했거나 선택된 포맷이 고음질이 아닐 때만 yt-dlp 폴백.
-                    if (streamUrl == null || !isHighFormat) {
+                    // 응답에 고음질(774/HIGH)이 아예 없는 곡(일반 업로드 영상 등)은 yt-dlp 도 고음질을 얻을 수 없어
+                    // 곡마다 10초 넘게 낭비하고 요청만 늘린다 → 해독 실패(streamUrl == null)일 때만 시도한다.
+                    val highOffered = responseToUse.streamingData?.adaptiveFormats
+                        ?.any { it.itag == 774 || it.audioQuality == "AUDIO_QUALITY_HIGH" } == true
+                    // 일반 경로가 실패했거나, 고음질이 있는데 선택된 포맷이 고음질이 아닐 때만 yt-dlp 폴백.
+                    if (streamUrl == null || (!isHighFormat && highOffered)) {
                         Timber.tag(TAG).d("yt-dlp 고음질 폴백 시도 (현재 itag=${format.itag}, streamUrl=${if (streamUrl == null) "null" else "있음"})")
                         // 1순위: YtdlpDroid(QuickJS, 고속) 시도
                         val ytdlpDroidResult = YtdlpDroidExtractor.getAudioStream(videoId)
@@ -401,6 +418,9 @@ object YTPlayerUtils {
                             streamUrl = ytdlpUrl
                             streamUserAgent = ytdlpDroidResult?.userAgent
                             streamExpiresInSeconds = streamPlayerResponse.streamingData?.expiresInSeconds ?: 21540
+                            // 출처를 남겨야 이 URL 이 403/Source error 로 실패했을 때 WEB_REMIX(이 경로를
+                            // 시도하는 클라이언트)가 실패 표시돼 다음 해석이 폴백 클라이언트로 넘어간다.
+                            successClient = YTDLP_HQ_CLIENT
                             break
                         } else if (ytdlpUrl != null) {
                             Timber.tag(TAG).d("yt-dlp 결과(itag=${ytdlpDroidResult?.itag})가 기존 스트림(itag=${format.itag})보다 낫지 않음 → 기존 스트림 유지")
@@ -630,7 +650,9 @@ object YTPlayerUtils {
             Timber.tag(TAG).w("모든 클라이언트 실패 → 최후 yt-dlp 폴백 시도: videoId=$videoId")
             val referenceResponse = streamPlayerResponse ?: mainPlayerResponse
             val adaptiveFormats = referenceResponse?.streamingData?.adaptiveFormats
-            if (!adaptiveFormats.isNullOrEmpty()) {
+            if (referenceResponse != null && isOtfOnly(referenceResponse)) {
+                Timber.tag(TAG).w("OTF 전용 곡 — yt-dlp 최후 폴백도 범위 재생 포맷을 얻을 수 없어 생략: videoId=$videoId")
+            } else if (!adaptiveFormats.isNullOrEmpty()) {
                 val droidResult = YtdlpDroidExtractor.getAudioStream(videoId)
                 var lastResortUrl = droidResult?.url
                 var lastResortFormat = droidResult?.itag
@@ -660,6 +682,13 @@ object YTPlayerUtils {
             } else {
                 Timber.tag(TAG).w("최후 yt-dlp 폴백 불가: 포맷 메타데이터 없음")
             }
+        }
+
+        // 라이브 방송·처리 중인 영상처럼 조각 전송(OTF/HLS)만 있는 곡은 이 앱의 범위 요청 재생으로는
+        // 틀 수 없다. 다시 해석해도 같으므로 전용 예외로 알려 재시도 없이 건너뛰게 한다.
+        if (format == null) {
+            val reference = streamPlayerResponse ?: mainPlayerResponse
+            if (reference != null && isOtfOnly(reference)) throw NoPlayableFormatException(videoId)
         }
 
         if (streamPlayerResponse == null) {
@@ -694,6 +723,7 @@ object YTPlayerUtils {
 
         if (format == null) {
             Timber.tag(logTag).e("Could not find format")
+            val reference = streamPlayerResponse ?: mainPlayerResponse
             throw Exception("Could not find format")
         }
 
@@ -758,12 +788,26 @@ object YTPlayerUtils {
 
         val adaptiveFormats = playerResponse.streamingData?.adaptiveFormats ?: return null
 
-        val audioCapableFormats = adaptiveFormats.filter { it.isAudio }
-        if (audioCapableFormats.isEmpty()) return null
+        val offeredAudio = adaptiveFormats.filter { it.isAudio }
         Timber.tag(TAG).i(
             "Audio formats offered: " +
-                audioCapableFormats.joinToString { "${it.itag}(${it.bitrate / 1000}k ${it.audioQuality})" },
+                offeredAudio.joinToString {
+                    "${it.itag}(${it.bitrate / 1000}k ${it.audioQuality}${if (it.contentLength == null) " no-length" else ""})"
+                },
         )
+        // contentLength 가 없는 포맷은 OTF(조각 단위 전송) 스트림이라 범위 요청으로 받으면 초기화 조각만 오고
+        // 오디오가 오지 않아 버퍼링에서 멈춘다(2026-10 실측). 길이가 있는 포맷만 쓰고, 하나도 없으면 영상+음성
+        // 합본 포맷(progressive, 예: itag 18)으로 대신 재생한다(앱에 영상 렌더러가 없어 소리만 나온다).
+        val audioCapableFormats = offeredAudio.filter { it.contentLength != null }
+        if (audioCapableFormats.isEmpty()) {
+            val muxed = playerResponse.streamingData?.formats
+                ?.filter { it.contentLength != null && it.mimeType.contains("mp4a") }
+                ?.maxByOrNull { it.bitrate }
+            Timber.tag(TAG).w(
+                "No ranged audio format (all OTF/no-length) — using muxed fallback: ${muxed?.itag ?: "none"}",
+            )
+            return muxed
+        }
 
         val maxBitrate = audioCapableFormats.maxOfOrNull { it.bitrate } ?: return null
 
@@ -1048,5 +1092,10 @@ object YTPlayerUtils {
 
     fun forceRefreshForVideo(videoId: String) {
         Timber.tag(logTag).d("Force refreshing for videoId: $videoId")
+        // 거부된 URL 을 yt-dlp 5시간 캐시에서 다시 꺼내 쓰지 않게 비운다
+        YtdlpStreamExtractor.invalidate(videoId)
     }
+
+    /** yt-dlp 고음질 폴백(WEB_REMIX 시도 안에서 채택)으로 받은 스트림의 출처 이름. */
+    const val YTDLP_HQ_CLIENT = "ytdlp-hq"
 }

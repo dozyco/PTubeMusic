@@ -520,6 +520,11 @@ class MusicService :
     private var retryJob: Job? = null
     private var retryCount = 0
     private var initialBufferRecoveryJob: Job? = null
+    // 스트림 해석 중인 곡과 마지막 해석이 끝난 시각(초기 버퍼 정체 판정에서 해석 시간을 빼기 위해)
+    @Volatile
+    private var resolvingStreamMediaId: String? = null
+    @Volatile
+    private var streamResolvedAtMs = 0L
     private var initialBufferRecoveryAttemptedMediaId: String? = null
     // True only when stopOnError() paused playback purely because of a network outage
     // (waitOnNetworkError exhausting its attempts). Lets triggerRetry() know it's safe —
@@ -3151,6 +3156,15 @@ class MusicService :
         initialBufferRecoveryJob =
             scope.launch {
                 delay(INITIAL_BUFFER_RECOVERY_DELAY_MS)
+                // 아직 해석 중이거나 해석이 끝난 지 정체 기준 시간이 안 됐으면 더 기다린다
+                while (resolvingStreamMediaId == mediaId ||
+                    android.os.SystemClock.elapsedRealtime() - streamResolvedAtMs < INITIAL_BUFFER_RECOVERY_DELAY_MS
+                ) {
+                    if (player.playbackState != Player.STATE_BUFFERING || player.currentMediaItem?.mediaId != mediaId) {
+                        return@launch
+                    }
+                    delay(1_000)
+                }
                 if (player.playbackState != Player.STATE_BUFFERING ||
                     !player.playWhenReady ||
                     player.currentPosition >= INITIAL_BUFFER_RECOVERY_POSITION_MS ||
@@ -3172,6 +3186,8 @@ class MusicService :
                     failedStreamClient = failedStreamClient,
                     refreshCipherConfig = false,
                     retryReason = "initial buffer stall",
+                    // 느린 네트워크일 뿐일 수 있어 WEB_REMIX(774)를 5분간 배제하지는 않는다
+                    markClientFailed = false,
                 )
             }
     }
@@ -3482,6 +3498,16 @@ class MusicService :
             return
         }
 
+        // 재생 가능한 포맷이 없는 곡(OTF 전용)은 다시 해석해도 같으므로 요청을 반복하지 않고 바로 넘긴다
+        if (mediaId != null &&
+            generateSequence(error as Throwable) { it.cause }.any { it is YTPlayerUtils.NoPlayableFormatException }
+        ) {
+            Timber.tag(TAG).w("Song $mediaId has no ranged audio format (OTF only), skipping without retry")
+            markSongAsFailed(mediaId)
+            handleFinalFailure()
+            return
+        }
+
         if (mediaId != null) {
             performAggressiveCacheClear(mediaId)
         }
@@ -3767,6 +3793,7 @@ class MusicService :
         failedStreamClient: String?,
         refreshCipherConfig: Boolean,
         retryReason: String,
+        markClientFailed: Boolean = true,
     ) {
         if (hasExceededRetryLimit(mediaId)) {
             Timber.tag(TAG).w("Song $mediaId reached the retry limit during $retryReason")
@@ -3778,7 +3805,12 @@ class MusicService :
         incrementRetryCount(mediaId)
 
         songUrlCache.invalidate(mediaId)
-        if (failedStreamClient == "WEB_REMIX") {
+        // WEB_REMIX 와 그 안에서 채택한 yt-dlp 고음질 URL 이 거부되면 WEB_REMIX 를 잠시 배제해 다음 해석이
+        // 폴백 클라이언트로 넘어가게 한다. 출처를 모르면(캐시 없음 등) 이전처럼 배제 쪽을 택한다.
+        if (markClientFailed &&
+            (failedStreamClient == null || failedStreamClient == "WEB_REMIX" ||
+                failedStreamClient == YTPlayerUtils.YTDLP_HQ_CLIENT || failedStreamClient == "unknown")
+        ) {
             YTPlayerUtils.markWebRemixFailed(mediaId)
         }
         Timber.tag(TAG).d("Cleared cached URL for $mediaId after $retryReason (client=$failedStreamClient)")
@@ -3802,22 +3834,25 @@ class MusicService :
 
         val retryPosition = player.currentPosition
         val retryIndex = player.currentMediaItemIndex
-        val retryPlayWhenReady = player.playWhenReady
         retryJob?.cancel()
         retryJob =
             scope.launch {
                 delay(RETRY_DELAY_MS)
 
+                // 곡·위치가 바뀌었으면 사용자가 이미 다른 동작을 한 것이라 건너뛴다. playWhenReady 는
+                // 보지 않는다(포커스 일시 손실로 멈춰도 다시 준비는 해 둬야 GAIN 때 재생된다).
                 if (player.currentMediaItem?.mediaId != mediaId ||
                     player.currentMediaItemIndex != retryIndex ||
-                    player.currentPosition != retryPosition ||
-                    player.playWhenReady != retryPlayWhenReady
+                    player.currentPosition != retryPosition
                 ) {
                     Timber.tag(TAG).d("Skipping stale retry for $mediaId after $retryReason")
                     return@launch
                 }
 
                 retryJob = null
+                // 버퍼링에 멈춘 상태(초기 정체)에서는 같은 위치 seek·prepare 가 무시되므로 IDLE 로 되돌려
+                // 새로 해석한 URL 로 다시 준비하게 한다. 오류 경로는 이미 IDLE 이라 동작이 같다.
+                if (player.playbackState != Player.STATE_IDLE) player.stop()
                 player.seekTo(retryIndex, retryPosition)
                 player.prepare()
 
@@ -4289,145 +4324,152 @@ class MusicService :
                 Timber.tag(TAG).i("BYPASSING CACHE for $mediaId due to quality change")
             }
 
-            // ── 스킵 안정화 대기 (봇 플래그 예방) ──────────────────────────
-            // 수동 스킵/선곡 직후에는 /player 해석을 바로 쏘지 않고 잠깐 기다린다.
-            // 연속 스킵은 곡마다 innertube 요청을 터뜨려 YouTube가 봇으로 판정하는
-            // 유력 원인(2026-08 두 차례 계정 플래그). 대기 중 또 스킵하면 이 로드는
-            // ExoPlayer가 취소(스레드 인터럽트)하므로 지나친 곡은 네트워크 요청 없이
-            // 버려지고, 최종적으로 머문 곡만 해석된다. 자동 진행(AUTO)은 타임스탬프를
-            // 찍지 않으므로 대기 없이 기존과 동일하게 즉시 해석된다.
-            while (android.os.SystemClock.elapsedRealtime() - lastManualTransitionMs < RESOLVE_SETTLE_MS) {
-                try {
-                    Thread.sleep(150)
-                } catch (e: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    throw PlaybackException(
-                        "Skipped away during settle wait",
-                        e,
-                        PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
-                    )
-                }
-            }
-
-            val cacheGeneration = songUrlCache.generation(mediaId)
-            Timber.tag(TAG).i("FETCHING STREAM: $mediaId | quality=$audioQuality")
-            val playbackData =
-                runBlocking(Dispatchers.IO) {
-                    val song = database.songEntity(mediaId)
-                    YTPlayerUtils.playerResponseForPlayback(
-                        mediaId,
-                        audioQuality = audioQuality,
-                        connectivityManager = connectivityManager,
-                        contentHints = ContentHints(
-                            isExplicit = song?.explicit,
-                            isUploaded = song?.isUploaded,
-                        ),
-                    )
-                }.getOrElse { throwable ->
-                    AudioDiag.event("스트림 해석 실패: $mediaId | ${throwable.javaClass.simpleName}: ${throwable.message?.take(200)}")
-                    com.metrolist.music.automotive.LogBuffer.log("스트림 해석 실패: $mediaId | ${throwable.message?.take(200)}")
-                    when (throwable) {
-                        is PlaybackException -> {
-                            throw throwable
-                        }
-
-                        is java.net.ConnectException, is java.net.UnknownHostException -> {
-                            throw PlaybackException(
-                                getString(R.string.error_no_internet),
-                                throwable,
-                                PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
-                            )
-                        }
-
-                        is java.net.SocketTimeoutException -> {
-                            throw PlaybackException(
-                                getString(R.string.error_timeout),
-                                throwable,
-                                PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
-                            )
-                        }
-
-                        else -> {
-                            throw PlaybackException(
-                                getString(R.string.error_unknown),
-                                throwable,
-                                PlaybackException.ERROR_CODE_REMOTE_ERROR,
-                            )
-                        }
-                    }
-                }
-
-            val nonNullPlayback =
-                requireNotNull(playbackData) {
-                    getString(R.string.error_unknown)
-                }
-            AudioDiag.event(
-                "스트림 확보: $mediaId client=${nonNullPlayback.streamClient} itag=${nonNullPlayback.format.itag} " +
-                    "${nonNullPlayback.format.bitrate / 1000}kbps",
-            )
-            run {
-                val format = nonNullPlayback.format
-                val loudnessDb = nonNullPlayback.audioConfig?.loudnessDb
-                val perceptualLoudnessDb = nonNullPlayback.audioConfig?.perceptualLoudnessDb
-
-                Timber
-                    .tag(TAG)
-                    .d("Storing format for $mediaId with loudnessDb: $loudnessDb, perceptualLoudnessDb: $perceptualLoudnessDb")
-                if (loudnessDb == null && perceptualLoudnessDb == null) {
-                    Timber.tag(TAG).w("No loudness data available from YouTube for video: $mediaId")
-                }
-
-                // contentLength 없는 포맷(yt-dlp 폴백이 고른 포맷, OTF성 스트림 등)에서
-                // !! 강제 언랩으로 앱이 죽던 문제 — 이 경우 FormatEntity 저장만 생략하고
-                // 재생은 계속한다 (라우드니스 정규화만 해당 곡에서 기본값으로 동작).
-                val formatContentLength = format.contentLength
-                if (formatContentLength != null) {
-                    database.query {
-                        upsert(
-                            FormatEntity(
-                                id = mediaId,
-                                itag = format.itag,
-                                mimeType = format.mimeType.split(";")[0],
-                                codecs = format.mimeType.split("codecs=")[1].removeSurrounding("\""),
-                                bitrate = format.bitrate,
-                                sampleRate = format.audioSampleRate,
-                                contentLength = formatContentLength,
-                                loudnessDb = loudnessDb,
-                                perceptualLoudnessDb = perceptualLoudnessDb,
-                                playbackUrl = nonNullPlayback.playbackTracking?.videostatsPlaybackUrl?.baseUrl,
-                            ),
+            resolvingStreamMediaId = mediaId
+            try {
+                // ── 스킵 안정화 대기 (봇 플래그 예방) ──────────────────────────
+                // 수동 스킵/선곡 직후에는 /player 해석을 바로 쏘지 않고 잠깐 기다린다.
+                // 연속 스킵은 곡마다 innertube 요청을 터뜨려 YouTube가 봇으로 판정하는
+                // 유력 원인(2026-08 두 차례 계정 플래그). 대기 중 또 스킵하면 이 로드는
+                // ExoPlayer가 취소(스레드 인터럽트)하므로 지나친 곡은 네트워크 요청 없이
+                // 버려지고, 최종적으로 머문 곡만 해석된다. 자동 진행(AUTO)은 타임스탬프를
+                // 찍지 않으므로 대기 없이 기존과 동일하게 즉시 해석된다.
+                while (android.os.SystemClock.elapsedRealtime() - lastManualTransitionMs < RESOLVE_SETTLE_MS) {
+                    try {
+                        Thread.sleep(150)
+                    } catch (e: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw PlaybackException(
+                            "Skipped away during settle wait",
+                            e,
+                            PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
                         )
                     }
-                } else {
-                    Timber.tag(TAG).w("contentLength 없는 포맷 — FormatEntity 저장 생략 (itag=${format.itag}, $mediaId)")
-                }
-                recoverSongDeduped(mediaId, nonNullPlayback)
-
-                if (bypassCacheForQualityChange.remove(mediaId)) {
-                    Timber.tag(TAG).d("Cleared bypass cache flag for $mediaId after fresh fetch")
                 }
 
-                val streamUrl = nonNullPlayback.streamUrl
-                currentStreamClient.value = nonNullPlayback.streamClient
+                val cacheGeneration = songUrlCache.generation(mediaId)
+                Timber.tag(TAG).i("FETCHING STREAM: $mediaId | quality=$audioQuality")
+                val playbackData =
+                    runBlocking(Dispatchers.IO) {
+                        val song = database.songEntity(mediaId)
+                        YTPlayerUtils.playerResponseForPlayback(
+                            mediaId,
+                            audioQuality = audioQuality,
+                            connectivityManager = connectivityManager,
+                            contentHints = ContentHints(
+                                isExplicit = song?.explicit,
+                                isUploaded = song?.isUploaded,
+                            ),
+                        )
+                    }.getOrElse { throwable ->
+                        AudioDiag.event("스트림 해석 실패: $mediaId | ${throwable.javaClass.simpleName}: ${throwable.message?.take(200)}")
+                        com.metrolist.music.automotive.LogBuffer.log("스트림 해석 실패: $mediaId | ${throwable.message?.take(200)}")
+                        when (throwable) {
+                            is PlaybackException -> {
+                                throw throwable
+                            }
 
-                val streamHeaders = nonNullPlayback.effectiveStreamHeaders()
-                songUrlCache.put(
-                    mediaId = mediaId,
-                    url = streamUrl,
-                    requestHeaders = streamHeaders,
-                    clientName = nonNullPlayback.streamClient,
-                    expiresInSeconds = nonNullPlayback.streamExpiresInSeconds,
-                    expectedGeneration = cacheGeneration,
+                            is java.net.ConnectException, is java.net.UnknownHostException -> {
+                                throw PlaybackException(
+                                    getString(R.string.error_no_internet),
+                                    throwable,
+                                    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                                )
+                            }
+
+                            is java.net.SocketTimeoutException -> {
+                                throw PlaybackException(
+                                    getString(R.string.error_timeout),
+                                    throwable,
+                                    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+                                )
+                            }
+
+                            else -> {
+                                throw PlaybackException(
+                                    getString(R.string.error_unknown),
+                                    throwable,
+                                    PlaybackException.ERROR_CODE_REMOTE_ERROR,
+                                )
+                            }
+                        }
+                    }
+
+                val nonNullPlayback =
+                    requireNotNull(playbackData) {
+                        getString(R.string.error_unknown)
+                    }
+                AudioDiag.event(
+                    "스트림 확보: $mediaId client=${nonNullPlayback.streamClient} itag=${nonNullPlayback.format.itag} " +
+                        "${nonNullPlayback.format.bitrate / 1000}kbps",
                 )
+                run {
+                    val format = nonNullPlayback.format
+                    val loudnessDb = nonNullPlayback.audioConfig?.loudnessDb
+                    val perceptualLoudnessDb = nonNullPlayback.audioConfig?.perceptualLoudnessDb
 
-                nonNullPlayback.playbackTracking?.videostatsPlaybackUrl?.baseUrl?.let {
-                    playbackUrlCache[cacheKey(mediaId)] = it
+                    Timber
+                        .tag(TAG)
+                        .d("Storing format for $mediaId with loudnessDb: $loudnessDb, perceptualLoudnessDb: $perceptualLoudnessDb")
+                    if (loudnessDb == null && perceptualLoudnessDb == null) {
+                        Timber.tag(TAG).w("No loudness data available from YouTube for video: $mediaId")
+                    }
+
+                    // contentLength 없는 포맷(yt-dlp 폴백이 고른 포맷, OTF성 스트림 등)에서
+                    // !! 강제 언랩으로 앱이 죽던 문제 — 이 경우 FormatEntity 저장만 생략하고
+                    // 재생은 계속한다 (라우드니스 정규화만 해당 곡에서 기본값으로 동작).
+                    val formatContentLength = format.contentLength
+                    if (formatContentLength != null) {
+                        database.query {
+                            upsert(
+                                FormatEntity(
+                                    id = mediaId,
+                                    itag = format.itag,
+                                    mimeType = format.mimeType.split(";")[0],
+                                    codecs = format.mimeType.split("codecs=")[1].removeSurrounding("\""),
+                                    bitrate = format.bitrate,
+                                    sampleRate = format.audioSampleRate,
+                                    contentLength = formatContentLength,
+                                    loudnessDb = loudnessDb,
+                                    perceptualLoudnessDb = perceptualLoudnessDb,
+                                    playbackUrl = nonNullPlayback.playbackTracking?.videostatsPlaybackUrl?.baseUrl,
+                                ),
+                            )
+                        }
+                    } else {
+                        Timber.tag(TAG).w("contentLength 없는 포맷 — FormatEntity 저장 생략 (itag=${format.itag}, $mediaId)")
+                    }
+                    recoverSongDeduped(mediaId, nonNullPlayback)
+
+                    if (bypassCacheForQualityChange.remove(mediaId)) {
+                        Timber.tag(TAG).d("Cleared bypass cache flag for $mediaId after fresh fetch")
+                    }
+
+                    val streamUrl = nonNullPlayback.streamUrl
+                    currentStreamClient.value = nonNullPlayback.streamClient
+
+                    val streamHeaders = nonNullPlayback.effectiveStreamHeaders()
+                    songUrlCache.put(
+                        mediaId = mediaId,
+                        url = streamUrl,
+                        requestHeaders = streamHeaders,
+                        clientName = nonNullPlayback.streamClient,
+                        expiresInSeconds = nonNullPlayback.streamExpiresInSeconds,
+                        expectedGeneration = cacheGeneration,
+                    )
+
+                    nonNullPlayback.playbackTracking?.videostatsPlaybackUrl?.baseUrl?.let {
+                        playbackUrlCache[cacheKey(mediaId)] = it
+                    }
+
+                    return@Factory dataSpec
+                        .withUri(streamUrl.toUri())
+                        .subrange(dataSpec.uriPositionOffset, CHUNK_LENGTH)
+                        .withRequestHeaders(dataSpec.httpRequestHeaders + streamHeaders)
                 }
-
-                return@Factory dataSpec
-                    .withUri(streamUrl.toUri())
-                    .subrange(dataSpec.uriPositionOffset, CHUNK_LENGTH)
-                    .withRequestHeaders(dataSpec.httpRequestHeaders + streamHeaders)
+            } finally {
+                // 초기 버퍼 정체 감시는 해석이 끝난 뒤부터 시간을 잰다(yt-dlp 폴백 등으로 해석이 길어도 정체로 오판하지 않게)
+                resolvingStreamMediaId = null
+                streamResolvedAtMs = android.os.SystemClock.elapsedRealtime()
             }
         }
     }
@@ -4446,6 +4488,19 @@ class MusicService :
         volumeProcessor: VolumeNormalizationAudioProcessor,
         useAudioTrackPlaybackParams: Boolean,
     ) = object : DefaultRenderersFactory(this) {
+        // 음악 앱이라 영상 출력면이 없다. 영상 렌더러를 두지 않아야 OTF 대체용 영상+음성 합본 포맷에서
+        // 영상을 디코딩하지 않고 소리만 재생한다.
+        override fun buildVideoRenderers(
+            context: Context,
+            extensionRendererMode: Int,
+            mediaCodecSelector: MediaCodecSelector,
+            enableDecoderFallback: Boolean,
+            eventHandler: Handler,
+            eventListener: androidx.media3.exoplayer.video.VideoRendererEventListener,
+            allowedVideoJoiningTimeMs: Long,
+            out: java.util.ArrayList<androidx.media3.exoplayer.Renderer>,
+        ) = Unit
+
         override fun buildAudioRenderers(
             context: Context,
             extensionRendererMode: Int,

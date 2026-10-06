@@ -16,6 +16,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -44,6 +45,13 @@ object YtdlpStreamExtractor {
     fun init(context: Context) {
         appContext = context.applicationContext
         Timber.tag(TAG).d("YtdlpStreamExtractor 초기화 완료")
+    }
+
+    /** 이 곡의 캐시된 URL 을 모두 버린다(재생 중 403 등으로 거부된 경우). */
+    fun invalidate(videoId: String) {
+        extractorScope.launch {
+            cacheMutex.withLock { cache.keys.removeAll { it.startsWith("$videoId:") } }
+        }
     }
 
     suspend fun getStreamUrl(
