@@ -112,7 +112,7 @@ object YTPlayerUtils {
      * since it needs no session. Failure is swallowed; playback falls back to lazy init unchanged.
      */
     suspend fun prewarmPoToken() {
-        val sessionId = YouTube.visitorData ?: return
+        val sessionId = YouTube.visitorData?.takeIf { YouTube.isValidVisitorData(it) } ?: return
         if (!MAIN_CLIENT.useWebPoTokens) return
         runCatching {
             withContext(Dispatchers.IO) {
@@ -171,7 +171,7 @@ object YTPlayerUtils {
         Timber.tag(TAG).d("Authentication status: ${if (isLoggedIn) "LOGGED_IN" else "ANONYMOUS"}")
 
         // 서명 타임스탬프 조회와 PoToken 생성은 서로 독립 — 병렬로 실행해 로딩을 줄인다.
-        val sessionId = YouTube.visitorData
+        val sessionId = YouTube.visitorData?.takeIf { YouTube.isValidVisitorData(it) }
         val (signatureTimestamp, poToken) = coroutineScope {
             val stsDeferred = async(Dispatchers.IO) { getSignatureTimestampOrNull(videoId) }
             val poTokenDeferred = async(Dispatchers.IO) {
@@ -705,7 +705,7 @@ object YTPlayerUtils {
     ): Result<PlayerResponse> {
         Timber.tag(logTag).d("Fetching metadata player response for videoId: $videoId using MAIN_CLIENT: ${MAIN_CLIENT.clientName}")
         val signatureTimestamp = getSignatureTimestampOrNull(videoId)
-        val sessionId = YouTube.visitorData
+        val sessionId = YouTube.visitorData?.takeIf { YouTube.isValidVisitorData(it) }
         var poToken: PoTokenResult? = null
         if (MAIN_CLIENT.useWebPoTokens && sessionId != null) {
             try {
@@ -728,6 +728,10 @@ object YTPlayerUtils {
 
         val audioCapableFormats = adaptiveFormats.filter { it.isAudio }
         if (audioCapableFormats.isEmpty()) return null
+        Timber.tag(TAG).i(
+            "Audio formats offered: " +
+                audioCapableFormats.joinToString { "${it.itag}(${it.bitrate / 1000}k ${it.audioQuality})" },
+        )
 
         val maxBitrate = audioCapableFormats.maxOfOrNull { it.bitrate } ?: return null
 

@@ -116,7 +116,7 @@ class App :
             launch(Dispatchers.IO) {
                 delay(2500)
                 var waitedMs = 0
-                while (YouTube.visitorData == null && waitedMs < 12_000) {
+                while (!YouTube.isValidVisitorData(YouTube.visitorData) && waitedMs < 12_000) {
                     delay(500)
                     waitedMs += 500
                 }
@@ -232,19 +232,22 @@ class App :
                 .map { it[VisitorDataKey] }
                 .distinctUntilChanged()
                 .collect { visitorData ->
-                    val stored = visitorData?.takeIf { it != "null" }
+                    val stored = visitorData?.takeIf { YouTube.isValidVisitorData(it) }
                     if (stored != null) {
                         YouTube.visitorData = stored
                         return@collect
                     }
+                    // 빈 문자열 등 손상된 값이 저장돼 있으면 쓰지 않고 새로 발급받는다. 예전에는 ""가
+                    // 그대로 세션이 되어 다시 발급받지 않았고, PoToken·Premium 포맷이 계속 어긋났다.
+                    if (!YouTube.isValidVisitorData(YouTube.visitorData)) YouTube.visitorData = null
                     // 저장된 visitorData가 없다(첫 설치/로그아웃 후). 네트워크로 발급받아야 하는데,
                     // 이 호출이 첫 부팅 콜드 네트워크/일시적 throttle로 실패하면 세션 내내 null로 남아
                     // PoToken 생성·재생이 계속 실패했다(앱을 다시 켜야 복구). → 성공할 때까지 재시도한다.
                     launch(Dispatchers.IO) {
                         var attempt = 0
-                        while (YouTube.visitorData == null) {
+                        while (!YouTube.isValidVisitorData(YouTube.visitorData)) {
                             val fetched = runCatching { YouTube.visitorData().getOrNull() }.getOrNull()
-                            if (fetched != null) {
+                            if (fetched != null && YouTube.isValidVisitorData(fetched)) {
                                 YouTube.visitorData = fetched
                                 try {
                                     safeDataStoreEdit { settings -> settings[VisitorDataKey] = fetched }

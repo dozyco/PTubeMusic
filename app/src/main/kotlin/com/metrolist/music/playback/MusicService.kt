@@ -3403,6 +3403,12 @@ class MusicService :
 
     override fun onPlayerError(error: PlaybackException) {
         super.onPlayerError(error)
+        // 차량에서는 logcat 을 볼 수 없으므로 재생 실패 사유를 진단 기록(파일 저장)과 디버그 로그에 남긴다
+        val causes = generateSequence(error as Throwable) { it.cause }.take(4)
+            .joinToString(" ← ") { "${it.javaClass.simpleName}: ${it.message?.take(160)}" }
+        val failedId = player.currentMediaItem?.mediaId
+        AudioDiag.event("재생 오류 [${error.errorCodeName}] $failedId | $causes")
+        com.metrolist.music.automotive.LogBuffer.log("재생 오류 [${error.errorCodeName}] $failedId | $causes")
 
         if (!playerInitialized.value) {
             Timber.tag(TAG).e(error, "Player error occurred but player not initialized")
@@ -4225,6 +4231,8 @@ class MusicService :
                         ),
                     )
                 }.getOrElse { throwable ->
+                    AudioDiag.event("스트림 해석 실패: $mediaId | ${throwable.javaClass.simpleName}: ${throwable.message?.take(200)}")
+                    com.metrolist.music.automotive.LogBuffer.log("스트림 해석 실패: $mediaId | ${throwable.message?.take(200)}")
                     when (throwable) {
                         is PlaybackException -> {
                             throw throwable
@@ -4260,6 +4268,10 @@ class MusicService :
                 requireNotNull(playbackData) {
                     getString(R.string.error_unknown)
                 }
+            AudioDiag.event(
+                "스트림 확보: $mediaId client=${nonNullPlayback.streamClient} itag=${nonNullPlayback.format.itag} " +
+                    "${nonNullPlayback.format.bitrate / 1000}kbps",
+            )
             run {
                 val format = nonNullPlayback.format
                 val loudnessDb = nonNullPlayback.audioConfig?.loudnessDb

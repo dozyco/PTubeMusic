@@ -174,15 +174,32 @@ class InnerTube {
             if (setLogin && client.loginSupported) {
                 cookie?.let { cookie ->
                     append("cookie", cookie)
-                    if ("SAPISID" !in cookieMap) return@let
-                    val currentTime = System.currentTimeMillis() / 1000
-                    val sapisidHash = sha1("$currentTime ${cookieMap["SAPISID"]} ${YouTubeClient.ORIGIN_YOUTUBE_MUSIC}")
-                    append("Authorization", "SAPISIDHASH ${currentTime}_${sapisidHash}")
+                    val authorization = sidAuthorization(YouTubeClient.ORIGIN_YOUTUBE_MUSIC) ?: return@let
+                    append("Authorization", authorization)
+                    append("Origin", YouTubeClient.ORIGIN_YOUTUBE_MUSIC)
+                    append("X-Youtube-Bootstrap-Logged-In", "true")
                 }
             }
         }
         userAgent(client.userAgent)
         parameter("prettyPrint", false)
+    }
+
+    /**
+     * 공식 웹 클라이언트(와 yt-dlp)처럼 SAPISIDHASH 에 1P/3P 해시를 함께 붙인다. SAPISIDHASH 하나만
+     * 보내면 로그인은 인정돼도 Premium 오디오(itag 774/141)가 응답에서 빠질 수 있다.
+     * SAPISID 가 없고 __Secure-3PAPISID 만 있는 쿠키도 있어 그 값으로 대신한다.
+     */
+    private fun sidAuthorization(origin: String): String? {
+        val time = System.currentTimeMillis() / 1000
+        val secure3p = cookieMap["__Secure-3PAPISID"]
+        return listOf(
+            "SAPISIDHASH" to (cookieMap["SAPISID"] ?: secure3p),
+            "SAPISID1PHASH" to cookieMap["__Secure-1PAPISID"],
+            "SAPISID3PHASH" to secure3p,
+        ).mapNotNull { (scheme, sid) -> sid?.let { "$scheme ${time}_${sha1("$time $it $origin")}" } }
+            .takeIf { it.isNotEmpty() }
+            ?.joinToString(" ")
     }
 
     /**

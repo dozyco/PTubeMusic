@@ -103,8 +103,12 @@ object YouTube {
     var visitorData: String?
         get() = innerTube.visitorData
         set(value) {
-            innerTube.visitorData = value
+            // 빈 문자열이 세션으로 쓰이면 PoToken 이 빈 값에 묶이고 Premium 포맷(774)이 빠진다
+            innerTube.visitorData = value?.takeIf { it.isNotBlank() }
         }
+
+    /** sw.js_data 가 발급하는 visitorData 형식인지(빈 값·"null" 등 손상된 저장값 걸러내기). */
+    fun isValidVisitorData(value: String?): Boolean = value != null && VISITOR_DATA_REGEX.containsMatchIn(value)
     var dataSyncId: String?
         get() = innerTube.dataSyncId
         set(value) {
