@@ -142,6 +142,12 @@ import com.metrolist.music.constants.HideExplicitKey
 import com.metrolist.music.constants.HideVideoSongsKey
 import com.metrolist.music.constants.HistoryDuration
 import com.metrolist.music.constants.LastFMUseNowPlaying
+import com.metrolist.music.automotive.AudioDiag
+import com.metrolist.music.constants.DEFAULT_NAV_PROMPT_MODE
+import com.metrolist.music.constants.NAV_PROMPT_MODE_AVOID
+import com.metrolist.music.constants.NAV_PROMPT_MODE_BOOST
+import com.metrolist.music.constants.NAV_PROMPT_MODE_OFF
+import com.metrolist.music.constants.NavPromptModeKey
 import com.metrolist.music.constants.MediaSessionConstants
 import com.metrolist.music.constants.MediaSessionConstants.CommandAddToTargetPlaylist
 import com.metrolist.music.constants.MediaSessionConstants.CommandToggleLike
@@ -300,6 +306,26 @@ class MusicService :
     private var wasPlayingBeforeAudioFocusLoss = false
     private var hasAudioFocus = false
     private var reentrantFocusGain = false
+    private var pausingForFocusLoss = false
+    private var duckCompensationWatchdog: Job? = null
+
+    // 다른 앱 안내음(티맵 경고 등) 대응. 모드는 NavPromptModeKey 설정을 따른다.
+    @Volatile
+    private var navPromptMode = NAV_PROMPT_MODE_OFF
+    private var navPromptWatcher: NavPromptWatcher? = null
+    // 덕킹 회피 모드에서 -2 를 받고도 재생을 유지하는 중(포커스는 시스템이 안내 후 돌려줌)
+    private var yieldingToPrompt = false
+    // 양보 뒤 안내음이 한 번이라도 재생됐는지. 확인되지 않으면 YIELD_CONFIRM_MS 뒤 양보를 취소한다.
+    private var promptSeenDuringYield = false
+    private var yieldConfirmJob: Job? = null
+    // 양보 중 모드가 바뀌어 미뤄 둔 포커스 요청 교체
+    private var pendingFocusRequestSwap = false
+    private var promptBoostActive = false
+    private var promptBoostReleaseJob: Job? = null
+
+    // 모든 포커스 요청이 같은 리스너를 써야 시스템에서 같은 클라이언트로 취급돼, 요청 객체를
+    // 바꿔도 이전 등록이 따로 남지 않는다.
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { handleAudioFocusChange(it) }
     private var wasPlayingBeforeVolumeMute = false
     private var isPausedByVolumeMute = false
 
@@ -435,7 +461,7 @@ class MusicService :
     @Volatile
     private var normalizationEnabledCached: Boolean = false
 
-    // 사용자가 설정한 기본 부스트 (millibel). 기본 10dB = 1000mB.
+    // 사용자가 설정한 기본 부스트 (millibel). 기본값은 DEFAULT_BASE_BOOST_DB.
     @Volatile
     private var baseBoostMbCached: Int = com.metrolist.music.constants.DEFAULT_BASE_BOOST_DB * 100
 
@@ -712,6 +738,12 @@ class MusicService :
 
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         setupAudioFocusRequest()
+        AudioDiag.init(this)
+        AudioDiag.setPlayerVolume(player.volume)
+        scope.launch {
+            // 진단을 켜고 끌 때 미디어센터의 "소리 줄어듦 표시" 버튼을 넣고 뺀다
+            AudioDiag.enabledFlow.collect { updateNotification() }
+        }
 
         mediaLibrarySessionCallback.apply {
             service = this@MusicService
@@ -985,6 +1017,12 @@ class MusicService :
                     applyCachedAudioNormalizationNow()
                 }
             }
+
+        // 안내음 대응 모드 변경 감지
+        dataStore.data
+            .map { it[NavPromptModeKey] ?: DEFAULT_NAV_PROMPT_MODE }
+            .distinctUntilChanged()
+            .collectLatest(scope) { mode -> applyNavPromptMode(mode) }
 
         combine(
             dataStore.data.map { it[AudioOffload] ?: false },
@@ -1434,6 +1472,18 @@ class MusicService :
             }
         }
         player.addAnalyticsListener(PlaybackStatsListener(false, this@MusicService))
+        player.addAnalyticsListener(AudioDiag.analyticsListener)
+        // 진단의 앱 게인 계산에는 지금 소리를 내는 메인 플레이어의 volume 만 쓴다(크로스페이드 보조 플레이어 제외)
+        val createdPlayer = player
+        player.addListener(
+            object : Player.Listener {
+                override fun onVolumeChanged(volume: Float) {
+                    if (this@MusicService::player.isInitialized && this@MusicService.player === createdPlayer && !isCrossfading) {
+                        AudioDiag.setPlayerVolume(volume)
+                    }
+                }
+            },
+        )
 
         // Cleanup handled manually in onDestroy/release
         _playerFlow.value = player
@@ -1450,30 +1500,147 @@ class MusicService :
                         .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
                         .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
                         .build(),
-                ).setOnAudioFocusChangeListener { focusChange ->
-                    handleAudioFocusChange(focusChange)
-                }.setAcceptsDelayedFocusGain(true)
-                // 주의: setWillPauseWhenDucked(true)를 쓰면 안 된다 — AAOS(CarAudioFocus)는
-                // 이 플래그를 "덕킹 대신 일시정지 원함"으로 해석해 CAN_DUCK(-3) 대신
-                // LOSS_TRANSIENT(-2)를 보내서 네비 알림 때 노래가 일시정지된다(폴스타4 실차 확인).
-                // 플래그 없이 CAN_DUCK을 받아 리스너에서 무시(볼륨 유지)하는 방식을 쓴다.
+                ).setOnAudioFocusChangeListener(audioFocusListener)
+                .setAcceptsDelayedFocusGain(true)
+                // setWillPauseWhenDucked(true)면 AAOS(CarAudioFocus)는 내비 안내 때 덕킹 대신
+                // LOSS_TRANSIENT(-2)를 보내고 우리를 포커스 보유자에서 뺀다(폴스타4 실차 확인).
+                // 보유자가 아니면 CarDucking 이 미디어 버스를 덕킹 대상에 넣지 않으므로, 덕킹 회피
+                // 모드에서만 이 플래그를 켜고 -2 를 받아도 안내음이면 멈추지 않는다(handleAudioFocusChange).
+                .setWillPauseWhenDucked(navPromptMode == NAV_PROMPT_MODE_AVOID)
                 .build()
+    }
+
+    /** 안내음 대응 모드 변경: 감시기 켜기/끄기, 볼륨 보상 해제, 포커스 요청 종류 교체. */
+    private fun applyNavPromptMode(mode: Int) {
+        val previous = navPromptMode
+        navPromptMode = mode
+        AudioDiag.setNavPromptMode(navPromptModeLabel(mode))
+        if (mode == NAV_PROMPT_MODE_OFF) {
+            navPromptWatcher?.stop()
+            navPromptWatcher = null
+        } else if (navPromptWatcher == null) {
+            navPromptWatcher = NavPromptWatcher(audioManager, navPromptListener).also { it.start() }
+        }
+        if (mode != NAV_PROMPT_MODE_BOOST) releasePromptBoost()
+        if ((previous == NAV_PROMPT_MODE_AVOID) != (mode == NAV_PROMPT_MODE_AVOID)) {
+            // 덕킹 회피 여부는 포커스 요청 자체의 플래그라 요청을 바꿔 잡아야 한다. 일시 손실 중(양보 포함)에
+            // 바꾸면(반납·재요청) 안내 중인 티맵이 포커스를 영구히 잃으므로 GAIN 이 올 때 바꾼다.
+            val transientLoser =
+                yieldingToPrompt || (!hasAudioFocus && lastAudioFocusState == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+            if (transientLoser) {
+                pendingFocusRequestSwap = true
+                // 감시기 없이(끔) 또는 덕킹되지 않은 채(볼륨보상) 양보를 이어 가면 통화를 못 잡으므로 일반 -2 처럼
+                // 멈춘다. pending 을 먼저 세웠으므로 여기서 재요청이 나가지 않는다.
+                if (yieldingToPrompt) abortYield("모드 변경")
+            } else {
+                swapAudioFocusRequest()
+            }
+        }
+    }
+
+    private fun swapAudioFocusRequest() {
+        pendingFocusRequestSwap = false
+        // 등록되지 않은 요청을 반납해도 아무 일도 없으므로, 일시 손실·지연 대기 중이어도 일단 반납한다
+        audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+        hasAudioFocus = false
+        setupAudioFocusRequest()
+        if (player.playWhenReady || wasPlayingBeforeAudioFocusLoss) {
+            // 통화 중이면 DELAYED 를 받고, 끝나면 GAIN 이 와서 핸들러가 재개한다
+            if (requestAudioFocus() && wasPlayingBeforeAudioFocusLoss && !player.isPlaying) {
+                wasPlayingBeforeAudioFocusLoss = false
+                if (castConnectionHandler?.isCasting?.value != true) player.play()
+            }
+        }
+    }
+
+    /** 덕킹 회피 양보를 그만두고 일반 일시 손실처럼 멈춘다. 시스템이 포커스를 돌려주면(GAIN) 재개된다. */
+    private fun abortYield(reason: String) {
+        yieldConfirmJob?.cancel()
+        yieldConfirmJob = null
+        if (!yieldingToPrompt) return
+        yieldingToPrompt = false
+        wasPlayingBeforeAudioFocusLoss = player.playWhenReady || wasPlayingBeforeAudioFocusLoss
+        if (player.playWhenReady) pauseForFocusLoss()
+        AudioDiag.onYieldAborted(reason)
+    }
+
+    private fun navPromptModeLabel(mode: Int): String =
+        when (mode) {
+            NAV_PROMPT_MODE_BOOST -> "볼륨보상"
+            NAV_PROMPT_MODE_AVOID -> "덕킹회피"
+            else -> "끔"
+        }
+
+    private val navPromptListener =
+        object : NavPromptWatcher.Listener {
+            override fun onPromptActiveChanged(active: Boolean, usages: Set<String>) {
+                if (active && yieldingToPrompt) promptSeenDuringYield = true
+                if (navPromptMode == NAV_PROMPT_MODE_BOOST) {
+                    if (active) startPromptBoost(usages) else schedulePromptBoostRelease()
+                }
+            }
+
+            override fun onInterruptionChanged(active: Boolean, reason: String) {
+                AudioDiag.event("끼어들기 ${if (active) "감지" else "끝"}${if (reason.isNotEmpty()) ": $reason" else ""}")
+                // 덕킹 회피로 재생을 유지하던 중 통화·음성비서가 시작됨 → 원래의 일시 손실처럼 멈춘다
+                if (active && yieldingToPrompt) abortYield(reason)
+            }
+        }
+
+    private fun startPromptBoost(usages: Set<String>) {
+        promptBoostReleaseJob?.cancel()
+        promptBoostReleaseJob = null
+        if (promptBoostActive) return
+        promptBoostActive = true
+        com.metrolist.music.automotive.LogBuffer.log("안내음 감지(${usages.joinToString()}) — 보상 부스트 +${duckBoostMbCached / 100}dB")
+        if (duckCompensationActive) return
+        duckCompensationActive = true
+        applyCachedAudioNormalizationNow()
+        if (isCrossfading) AudioDiag.onCompensationDeferred() else AudioDiag.onCompensation(true, duckBoostMbCached)
+        duckCompensationWatchdog?.cancel()
+        duckCompensationWatchdog =
+            scope.launch {
+                delay(DUCK_COMPENSATION_MAX_MS)
+                releaseDuckCompensation("최대 시간 초과")
+            }
+    }
+
+    private fun schedulePromptBoostRelease() {
+        if (!promptBoostActive) return
+        promptBoostReleaseJob?.cancel()
+        // 안내음 플레이어가 멈춘 뒤에도 차량이 덕킹을 푸는 데 잠깐 걸리므로 바로 내리지 않는다
+        // (실제로 들리는 해제는 출력 버퍼 지연만큼 더 늦다)
+        promptBoostReleaseJob =
+            scope.launch {
+                delay(PROMPT_BOOST_RELEASE_DELAY_MS)
+                releasePromptBoost()
+            }
+    }
+
+    private fun releasePromptBoost() {
+        promptBoostReleaseJob?.cancel()
+        promptBoostReleaseJob = null
+        if (!promptBoostActive) return
+        promptBoostActive = false
+        releaseDuckCompensation("안내음 끝")
     }
 
     private fun handleAudioFocusChange(focusChange: Int) {
         com.metrolist.music.automotive.LogBuffer.log("오디오포커스 변경: focusChange=$focusChange (LOSS=-1, LOSS_TRANSIENT=-2, CAN_DUCK=-3, GAIN=1)")
+        AudioDiag.onFocusChange(
+            focusChange,
+            "playWhenReady=${player.playWhenReady} playing=${player.isPlaying} " +
+                "volume=${"%.2f".format(java.util.Locale.US, player.volume)} 보상=$duckCompensationActive",
+        )
         when (focusChange) {
             AudioManager.AUDIOFOCUS_GAIN,
             AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
             -> {
                 hasAudioFocus = true
+                yieldingToPrompt = false
+                yieldConfirmJob?.cancel()
                 audioFocusVolumeMultiplier.value = 1f
-                // 덕킹이 끝났으므로 보상 부스트 해제
-                if (duckCompensationActive) {
-                    com.metrolist.music.automotive.LogBuffer.log("덕킹 종료 — 보상 부스트 해제")
-                    duckCompensationActive = false
-                    applyCachedAudioNormalizationNow()
-                }
+                releaseDuckCompensation("포커스 복귀")
 
                 if (wasPlayingBeforeAudioFocusLoss && !player.isPlaying && !reentrantFocusGain) {
                     reentrantFocusGain = true
@@ -1491,27 +1658,60 @@ class MusicService :
 
                 applyEffectiveVolume()
                 lastAudioFocusState = focusChange
+                // 양보 중에 미뤄 둔 모드 전환(포커스 요청 교체)을 이제 처리한다
+                if (pendingFocusRequestSwap) swapAudioFocusRequest()
             }
 
             AudioManager.AUDIOFOCUS_LOSS -> {
                 hasAudioFocus = false
+                yieldingToPrompt = false
+                yieldConfirmJob?.cancel()
                 audioFocusVolumeMultiplier.value = 1f
-                duckCompensationActive = false
-                wasPlayingBeforeAudioFocusLoss = player.isPlaying
-                if (player.isPlaying) {
-                    player.pause()
+                releaseDuckCompensation("포커스 영구 손실")
+                // 영구 손실은 다른 미디어 소스가 포커스를 가져간 것 — 나중에 자동 재개하지 않는다.
+                wasPlayingBeforeAudioFocusLoss = false
+                if (player.playWhenReady) {
+                    pauseForFocusLoss()
                 }
-                abandonAudioFocus()
+                // hasAudioFocus 를 이미 내렸으므로 abandonAudioFocus() 의 가드를 거치지 않고 직접 반납한다.
+                audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+                if (pendingFocusRequestSwap) {
+                    pendingFocusRequestSwap = false
+                    setupAudioFocusRequest()
+                }
                 lastAudioFocusState = focusChange
             }
 
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 hasAudioFocus = false
                 audioFocusVolumeMultiplier.value = 1f
-                duckCompensationActive = false
-                wasPlayingBeforeAudioFocusLoss = player.isPlaying
-                if (player.isPlaying) {
-                    player.pause()
+                releaseDuckCompensation("포커스 일시 손실")
+                val watcher = navPromptWatcher
+                watcher?.refreshMode()
+                if (navPromptMode == NAV_PROMPT_MODE_AVOID && watcher != null && !watcher.interruptionActive) {
+                    // 덕킹 회피: willPauseWhenDucked 로 바뀐 -2 는 대부분 내비 안내음이다. 멈추지 않고
+                    // 포커스만 양보해 차량이 음악을 덕킹하지 않게 한다. 통화·음성비서가 감지되거나
+                    // 정해진 시간 안에 안내음이 확인되지 않으면 그때 멈춘다(abortYield).
+                    // 안내가 끝나면 시스템이 GAIN 을 돌려준다.
+                    yieldingToPrompt = true
+                    promptSeenDuringYield = watcher.promptActive
+                    AudioDiag.onYield()
+                    yieldConfirmJob?.cancel()
+                    yieldConfirmJob =
+                        scope.launch {
+                            delay(YIELD_CONFIRM_MS)
+                            if (yieldingToPrompt && !promptSeenDuringYield) abortYield("안내음 미감지")
+                        }
+                    lastAudioFocusState = focusChange
+                    return
+                }
+                // isPlaying 이 아니라 playWhenReady 기준: 버퍼링 중에 손실되면 isPlaying=false 라
+                // 멈추지도 복귀 대상으로 기억하지도 않아, 버퍼링이 끝나면 포커스 없이 재생됐다.
+                // GAIN 직후 지연 재개(300ms)를 기다리는 사이 다시 손실되면 재개 의도를 유지한다.
+                wasPlayingBeforeAudioFocusLoss =
+                    player.playWhenReady || (reentrantFocusGain && wasPlayingBeforeAudioFocusLoss)
+                if (player.playWhenReady) {
+                    pauseForFocusLoss()
                 }
                 lastAudioFocusState = focusChange
             }
@@ -1519,10 +1719,21 @@ class MusicService :
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                 // 네비 음성·속도 경고음 등의 덕킹 요청: 앱은 볼륨을 낮추지 않고,
                 // 차량(HAL)이 낮춘 만큼을 보상 부스트로 상쇄한다.
+                // AAOS 는 RECEIVE_CAR_AUDIO_DUCKING_EVENTS(시스템 권한)가 없는 앱에 이 콜백을
+                // 보내지 않으므로, 실제로 오는지는 오디오 진단 리포트로 확인한다.
                 com.metrolist.music.automotive.LogBuffer.log("덕킹 감지 — 보상 부스트 +${duckBoostMbCached / 100}dB 적용")
                 audioFocusVolumeMultiplier.value = 1f
                 duckCompensationActive = true
                 applyCachedAudioNormalizationNow()
+                // 크로스페이드 중에는 게인 적용이 끝날 때로 미뤄진다(cleanupCrossfade 에서 보고)
+                if (isCrossfading) AudioDiag.onCompensationDeferred() else AudioDiag.onCompensation(true, duckBoostMbCached)
+                // GAIN 이 오지 않으면 보상이 영원히 남으므로 상한 시간 뒤 스스로 해제한다.
+                duckCompensationWatchdog?.cancel()
+                duckCompensationWatchdog =
+                    scope.launch {
+                        delay(DUCK_COMPENSATION_MAX_MS)
+                        releaseDuckCompensation("최대 시간 초과")
+                    }
                 lastAudioFocusState = focusChange
             }
 
@@ -1535,11 +1746,45 @@ class MusicService :
         }
     }
 
+    private fun releaseDuckCompensation(reason: String) {
+        duckCompensationWatchdog?.cancel()
+        duckCompensationWatchdog = null
+        promptBoostReleaseJob?.cancel()
+        promptBoostReleaseJob = null
+        promptBoostActive = false
+        if (!duckCompensationActive) return
+        com.metrolist.music.automotive.LogBuffer.log("덕킹 종료($reason) — 보상 부스트 해제")
+        duckCompensationActive = false
+        applyCachedAudioNormalizationNow()
+        AudioDiag.onCompensation(false, 0)
+    }
+
+    private fun pauseForFocusLoss() {
+        pausingForFocusLoss = true
+        try {
+            player.pause()
+        } finally {
+            pausingForFocusLoss = false
+        }
+    }
+
     private fun requestAudioFocus(): Boolean {
         if (hasAudioFocus) return true
+        // 덕킹 회피로 양보 중이면 다시 요청하지 않는다. 우리는 시스템에 일시 손실자로 남아 있어 안내가
+        // 끝나면 GAIN 이 오고, 지금 요청하면 안내 중인 앱(티맵)이 포커스를 영구히 잃는다.
+        if (yieldingToPrompt) return true
+
+        // 일시 손실 중 미뤄 둔 모드 전환이 남아 있으면 새 플래그의 요청으로 바꿔서 요청한다
+        // (사용자가 직접 재생해 GAIN 없이 포커스를 다시 얻는 경우)
+        if (pendingFocusRequestSwap) {
+            pendingFocusRequestSwap = false
+            audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+            setupAudioFocusRequest()
+        }
 
         audioFocusRequest?.let { request ->
             val result = audioManager.requestAudioFocus(request)
+            AudioDiag.onFocusRequest(result)
             hasAudioFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
             return hasAudioFocus
         }
@@ -1547,11 +1792,15 @@ class MusicService :
     }
 
     private fun abandonAudioFocus() {
-        if (hasAudioFocus) {
-            audioFocusRequest?.let { request ->
-                audioManager.abandonAudioFocusRequest(request)
-                hasAudioFocus = false
-            }
+        // 일시 손실·양보·DELAYED 대기 중에도 시스템에 등록이 남아 있으므로 플래그와 무관하게 반납한다
+        // (등록되지 않은 요청의 반납은 아무 일도 하지 않는다)
+        yieldConfirmJob?.cancel()
+        audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+        hasAudioFocus = false
+        yieldingToPrompt = false
+        if (pendingFocusRequestSwap) {
+            pendingFocusRequestSwap = false
+            setupAudioFocusRequest()
         }
     }
 
@@ -1662,8 +1911,22 @@ class MusicService :
     }
 
     private fun updateNotification(isLiked: Boolean? = currentSong.value?.song?.let { if (it.isEpisode) it.inLibrary != null else it.liked }) {
+        // 오디오 진단 중에는 미디어센터 맨 앞에 "소리 줄어듦 표시" 버튼을 둔다(동승자·정차 후 사용).
+        val diagButtons =
+            if (AudioDiag.enabled) {
+                listOf(
+                    CommandButton
+                        .Builder()
+                        .setDisplayName("소리 줄어듦 표시")
+                        .setIconResId(R.drawable.bug_report)
+                        .setSessionCommand(MediaSessionConstants.CommandDiagMark)
+                        .build(),
+                )
+            } else {
+                emptyList()
+            }
         mediaSession?.setCustomLayout(
-            listOf(
+            diagButtons + listOf(
                 CommandButton
                     .Builder()
                     .setDisplayName(
@@ -2384,6 +2647,7 @@ class MusicService :
      * 오디오 오프로드 중에는 AudioProcessor 가 우회되므로 LoudnessEnhancer 로 폴백.
      */
     private fun setEffectiveLoudnessGain(totalGainMb: Int) {
+        AudioDiag.onGainApplied(totalGainMb, duckCompensationMb(), viaEnhancer = offloadActiveCached)
         if (!offloadActiveCached) {
             synchronized(playerVolumeProcessors) {
                 playerVolumeProcessors.values.forEach {
@@ -2620,6 +2884,11 @@ class MusicService :
     // onMediaItemTransition call, so we can decide whether IT finished
     // naturally (and is therefore safe to mark as fully cached).
     private var lastTransitionedMediaId: String? = null
+
+    // 마지막 수동 전환(스킵/선곡) 시각. 스트림 해석은 이 시각으로부터
+    // RESOLVE_SETTLE_MS 지날 때까지 보류된다 (createDataSourceFactory 참조).
+    @Volatile
+    private var lastManualTransitionMs = Long.MIN_VALUE / 2
     private var previousEpisodePosition: Long = 0L
 
     /**
@@ -2659,6 +2928,14 @@ class MusicService :
         mediaItem: MediaItem?,
         reason: Int,
     ) {
+        // 자연 진행(AUTO)/반복(REPEAT)이 아닌 전환 = 사용자의 스킵·선곡.
+        // 이 시각을 기록해 두면 스트림 해석이 "스킵이 잦아들 때까지" 보류된다.
+        if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_AUTO &&
+            reason != Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
+        ) {
+            lastManualTransitionMs = android.os.SystemClock.elapsedRealtime()
+        }
+
         // The track that was playing before this transition only gets marked as
         // "fully cached" if it advanced AUTOmatically (i.e. it actually finished),
         // never on a manual skip/seek. lastTransitionedMediaId must be read BEFORE
@@ -2820,6 +3097,10 @@ class MusicService :
         }
 
         if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) {
+            // 일시 손실 중 사용자가 직접 재생을 눌렀으면 그 선택이 우선 — 포커스 복귀 때 다시 재개 처리하지 않는다.
+            if (!pausingForFocusLoss) {
+                wasPlayingBeforeAudioFocusLoss = false
+            }
             if (playWhenReady) {
                 isPausedByVolumeMute = false
             }
@@ -2868,6 +3149,7 @@ class MusicService :
         }
 
         if (events.containsAny(Player.EVENT_IS_PLAYING_CHANGED)) {
+            AudioDiag.setPlaying(player.isPlaying)
             updateWidgetUI(player.isPlaying)
             if (player.isPlaying) {
                 discordIntentionalDisconnect = false
@@ -3534,6 +3816,7 @@ class MusicService :
         muted: Boolean,
     ) {
         super.onDeviceVolumeChanged(volume, muted)
+        AudioDiag.onDeviceVolume(volume, muted)
         val pauseOnMute = dataStore.get(PauseOnMute, false)
 
         if ((volume == 0 || muted) && pauseOnMute) {
@@ -3906,6 +4189,26 @@ class MusicService :
                 }
             } else {
                 Timber.tag(TAG).i("BYPASSING CACHE for $mediaId due to quality change")
+            }
+
+            // ── 스킵 안정화 대기 (봇 플래그 예방) ──────────────────────────
+            // 수동 스킵/선곡 직후에는 /player 해석을 바로 쏘지 않고 잠깐 기다린다.
+            // 연속 스킵은 곡마다 innertube 요청을 터뜨려 YouTube가 봇으로 판정하는
+            // 유력 원인(2026-08 두 차례 계정 플래그). 대기 중 또 스킵하면 이 로드는
+            // ExoPlayer가 취소(스레드 인터럽트)하므로 지나친 곡은 네트워크 요청 없이
+            // 버려지고, 최종적으로 머문 곡만 해석된다. 자동 진행(AUTO)은 타임스탬프를
+            // 찍지 않으므로 대기 없이 기존과 동일하게 즉시 해석된다.
+            while (android.os.SystemClock.elapsedRealtime() - lastManualTransitionMs < RESOLVE_SETTLE_MS) {
+                try {
+                    Thread.sleep(150)
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw PlaybackException(
+                        "Skipped away during settle wait",
+                        e,
+                        PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+                    )
+                }
             }
 
             Timber.tag(TAG).i("FETCHING STREAM: $mediaId | quality=$audioQuality")
@@ -4352,6 +4655,11 @@ class MusicService :
         DiscordRpcManager.destroy()
         connectivityObserver.unregister()
         abandonAudioFocus()
+        duckCompensationWatchdog?.cancel()
+        promptBoostReleaseJob?.cancel()
+        navPromptWatcher?.stop()
+        navPromptWatcher = null
+        AudioDiag.stopWatching()
         closeAudioEffectSession()
         mediaLibrarySessionCallback.release()
         mediaSession?.release()
@@ -4871,6 +5179,7 @@ class MusicService :
 
     private fun startCrossfade() {
         if (isCrossfading) return
+        AudioDiag.setCrossfading(true)
 
         // Disable normalization on all processors during crossfade
         // (크로스페이드는 player.volume 램프로 진행되므로 게인 프로세서를 잠시 끈다)
@@ -4890,7 +5199,10 @@ class MusicService :
             } else {
                 player.nextMediaItemIndex
             }
-        if (targetIndex == C.INDEX_UNSET) return
+        if (targetIndex == C.INDEX_UNSET) {
+            AudioDiag.setCrossfading(false)
+            return
+        }
 
         secondaryPlayer = createExoPlayer()
         val secPlayer = secondaryPlayer!!
@@ -4917,6 +5229,7 @@ class MusicService :
             synchronized(playerVolumeProcessors) { playerVolumeProcessors.remove(secPlayer) }
             secPlayer.release()
             secondaryPlayer = null
+            AudioDiag.setCrossfading(false)
             return
         }
 
@@ -5032,6 +5345,9 @@ class MusicService :
         sleepTimer?.notifySongTransition()
 
         applyCachedAudioNormalizationNow()
+        AudioDiag.setPlayerVolume(player.volume)
+        AudioDiag.setCrossfading(false)
+        if (duckCompensationActive) AudioDiag.onCompensation(true, duckBoostMbCached)
 
         if (fadingPlayerSessionId != C.AUDIO_SESSION_ID_UNSET && fadingPlayerSessionId > 0) {
             closeAudioEffectSession(sessionIdOverride = fadingPlayerSessionId, clearNormalizationCache = true)
@@ -5068,10 +5384,23 @@ class MusicService :
         const val PERSISTENT_AUTOMIX_FILE = "persistent_automix.data"
         const val PERSISTENT_PLAYER_STATE_FILE = "persistent_player_state.data"
         const val MAX_CONSECUTIVE_ERR = 5
+
+        // 덕킹 보상이 GAIN 없이 남아 있을 수 있는 최대 시간
+        const val DUCK_COMPENSATION_MAX_MS = 30_000L
+
+        // 안내음이 끝난 뒤 볼륨 보상을 내리기까지 기다리는 시간. 게인은 출력 버퍼만큼(약 0.25~0.75초)
+        // 늦게 들리므로 해제도 그만큼 저절로 늦어진다 — 여기서는 차량이 덕킹을 푸는 틈만 더한다.
+        const val PROMPT_BOOST_RELEASE_DELAY_MS = 150L
+
+        // 덕킹 회피로 양보한 뒤 안내음 재생을 확인하기까지 기다리는 시간(내비 TTS 합성 시간 포함)
+        const val YIELD_CONFIRM_MS = 2_000L
         const val MAX_RETRY_COUNT = 10
 
         // 관련 곡(빠른 선곡용) 수집 최소 간격 — 곡당 요청 수 절감 (봇 플래그 예방)
         const val RELATED_FETCH_MIN_INTERVAL_MS = 10 * 60 * 1000L
+
+        // 수동 스킵/선곡 후 스트림 해석까지의 안정화 대기 — 연속 스킵 시 요청 폭주 차단
+        const val RESOLVE_SETTLE_MS = 1_500L
 
         private const val MAX_GAIN_MB = 300 // Maximum gain in millibels (3 dB)
         private const val MIN_GAIN_MB = -1500 // Minimum gain in millibels (-15 dB)

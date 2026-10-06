@@ -144,6 +144,15 @@ const val DEFAULT_BASE_BOOST_DB = 0
 val DuckBoostDbKey = intPreferencesKey("duckBoostDb")
 const val DEFAULT_DUCK_BOOST_DB = 10
 
+// 다른 앱 안내음(티맵 경고, 내비 음성) 재생 중 음악 처리 방식.
+// 0 = 차량 기본(아무것도 안 함), 1 = 볼륨 보상(DuckBoostDb 만큼 게인 상승),
+// 2 = 덕킹 회피(실험: 안내음 동안 포커스 보유자에서 빠져 차량이 음악을 줄이지 않게 함)
+val NavPromptModeKey = intPreferencesKey("navPromptMode")
+const val NAV_PROMPT_MODE_OFF = 0
+const val NAV_PROMPT_MODE_BOOST = 1
+const val NAV_PROMPT_MODE_AVOID = 2
+const val DEFAULT_NAV_PROMPT_MODE = NAV_PROMPT_MODE_OFF
+
 enum class LoudnessLevel(
     val targetLufs: Float
 ) {

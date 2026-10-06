@@ -1,0 +1,1215 @@
+/**
+ * Metrolist Project (C) 2026
+ * Licensed under GPL-3.0 | See git history for contributors
+ */
+
+package com.metrolist.music.automotive
+
+import android.content.ContentValues
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
+import android.media.AudioTrack
+import android.media.audiofx.AudioEffect
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
+import android.provider.MediaStore
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioSink
+import com.metrolist.music.BuildConfig
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.PI
+import kotlin.math.log10
+import kotlin.math.sin
+
+/**
+ * 차량 경고음·안내음이 나올 때 음악이 작아지는 원인을 가리기 위한 오디오 진단 기록기.
+ *
+ * 경고음 한 번(덕킹 에피소드)마다 "그 순간 Android 에 무슨 신호가 있었고, 앱 출력 게인이
+ * 실제로 변했는가"를 남긴다. 판정 기준:
+ *  - A: Android 쪽 신호 없음 + 앱 게인 그대로 → 차량(앰프/DSP) 내부에서 줄임. 앱은 감지 불가.
+ *  - B: 다른 Android 플레이어(내비 안내, 경고음 usage)가 재생 중
+ *       → 차량이 Android 덕킹 신호로 음악을 낮추는 경로. 앱이 감지할 수 있어 보상 후보.
+ *  - C: 포커스 CAN_DUCK(-3) 수신 → 기존 보상 기능이 동작하는 경로.
+ *  - D: 포커스 일시 손실(-2)/손실(-1) → 덕킹이 아니라 일시정지 경로.
+ *  - E: 앱 출력 게인 자체가 줄어듦 → 앱 쪽 원인.
+ *  - T: 앱이 직접 낸 자가 테스트 톤.
+ *
+ * 앱 PCM 레벨은 곡 내용에 따라 수 dB씩 흔들리므로 판정은 절대 레벨이 아니라 앱이 적용한
+ * 게인(프로세서/enhancer 게인 + 메인 플레이어 volume)으로 한다. 곡 전환이나 볼륨 조작으로
+ * 게인이 바뀐 구간은 E 판정을 보류한다. 차량이 실제로 몇 dB 줄였는지는 앱 안에서 측정할 수
+ * 없다(HAL/앰프 이후 출력을 볼 공개 API가 없음) — 외부 소음계 앱으로 잰다.
+ *
+ * 상태 변경은 전용 스레드 하나에서 처리한다. 사이드로드 앱의 일반 권한만 쓴다.
+ */
+@OptIn(UnstableApi::class)
+object AudioDiag {
+    private const val PREFS = "audio_diag"
+    private const val KEY_ENABLED = "enabled"
+    private const val KEY_SURROUND = "surround_tag"
+
+    private const val MAX_EVENTS = 3000
+    private const val MAX_EPISODES = 200
+    private const val LEVEL_FRAMES = 1200 // 10 Hz × 120초
+    private const val HANG_MS = 1_500L
+    private const val MAX_EPISODE_MS = 60_000L
+    private const val BASELINE_MS = 3_000L
+    private const val MARKER_LOOKBACK_MS = 30_000L
+    private const val MARKER_CLASSIFY_MS = 10_000L
+    private const val SIGNAL_KEEP_MS = 120_000L
+    private const val CHECK_INTERVAL_MS = 250L
+    private const val FILE_LIMIT_BYTES = 1_000_000L
+    private const val GAIN_DROP_THRESHOLD_DB = 1.0f
+    private const val TONE_MS = 1600
+    private const val TONE_RATE = 48_000
+
+    val SURROUND_TAGS = listOf("미지정", "끔", "낮음", "표준", "높음")
+
+    private val MEDIA_USAGE_NAMES = setOf("USAGE_MEDIA", "USAGE_GAME", "USAGE_UNKNOWN")
+
+    @Volatile
+    var enabled: Boolean = false
+        private set
+    private val enabledState = MutableStateFlow(false)
+    val enabledFlow: StateFlow<Boolean> = enabledState.asStateFlow()
+
+    @Volatile
+    var surroundTag: String = SURROUND_TAGS.first()
+        private set
+
+    // 안내음 대응 모드(MusicService 가 알려 줌). 에피소드마다 기록해 모드별 효과를 비교한다.
+    @Volatile
+    private var navPromptModeLabel: String = "끔"
+
+    private lateinit var appContext: Context
+    private var handler: Handler? = null
+    private var audioManager: AudioManager? = null
+    private var playbackCallback: AudioManager.AudioPlaybackCallback? = null
+    private var modeListener: AudioManager.OnModeChangedListener? = null
+    private var car: AudioDiagCar? = null
+    private var callbacksRegistered = false
+    private val selfTestInFlight = AtomicBoolean(false)
+
+    private val lock = Any()
+    private val events = ArrayDeque<String>()
+    private val episodes = ArrayDeque<String>()
+    private val focusCounts = sortedMapOf<Int, Int>()
+    private var snapshot: String = "(아직 없음)"
+
+    // ── 아래는 진단 스레드에서만 접근 ─────────────────────────────────────
+    private val frameTime = LongArray(LEVEL_FRAMES)
+    private val frameGainDb = FloatArray(LEVEL_FRAMES)
+    private val framePostDb = FloatArray(LEVEL_FRAMES)
+    private var frameHead = 0
+    private var frameCount = 0
+
+    private class OtherPlayer(val usage: String, val content: String, val since: Long, val device: String, val self: Boolean)
+
+    private val otherPlayers = HashMap<String, OtherPlayer>()
+    private var mediaPlayerCount = 0
+    private var transientFocusLoss = false
+    private var selfTestRunning = false
+    private var selfTestUsage: String? = null
+    private var compensationOn = false
+    private var lastGainLogged: String? = null
+    private var lastNonDuckGainMb: Int? = null
+    private var lastNonDuckChangeAt = Long.MIN_VALUE
+    private var episodeSeq = 0
+    private var lastClosedId = 0
+    private var lastClosedAt = Long.MIN_VALUE
+
+    /** 판정 근거가 되는 신호. endTime 이 null 이면 아직 진행 중. */
+    private class Signal(
+        val time: Long,
+        val description: String,
+        val focusCode: Int?,
+        val usage: String?,
+        val key: String?,
+    ) {
+        var endTime: Long? = null
+    }
+
+    private val signals = ArrayDeque<Signal>()
+
+    private class Episode(
+        val id: Int,
+        val start: Long,
+        val startWall: Long,
+        val baselineGainDb: Float?,
+        val streamVolumeBefore: String,
+    ) {
+        val triggers = LinkedHashSet<String>()
+        val focusCodes = mutableListOf<Int>()
+        val usages = LinkedHashSet<String>()
+        var markers = 0
+        var selfTest = false
+        var yielded = false
+        var wasPlaying = false
+        var compensationApplied = false
+        var nonDuckGainChange = false
+        var lastActive = start
+        var minGainDb = Float.POSITIVE_INFINITY
+        var maxGainDb = Float.NEGATIVE_INFINITY
+        var frames = 0
+    }
+
+    private var episode: Episode? = null
+
+    // 메인 스레드·오디오 스레드에서 갱신되는 현재값
+    @Volatile
+    private var playerVolume = 1f
+
+    @Volatile
+    private var enhancerGainMb = 0
+
+    @Volatile
+    private var crossfading = false
+
+    // 메인 플레이어가 실제로 소리를 내는 중인지. 레벨 프레임 유무와 별개로 "재생 안 함"을 가른다
+    // (크로스페이드·오프로드 중에는 재생 중이어도 프레임이 없다).
+    @Volatile
+    private var playing = false
+
+    @Volatile
+    private var offloadActual: Boolean? = null
+
+    @Volatile
+    private var trackInfo: String = "?"
+
+    private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+    private val fileStampFormat = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
+
+    // ── 초기화 ──────────────────────────────────────────────────────────
+
+    /**
+     * 프로세스당 한 번 초기화하고, 이후 호출(서비스가 같은 프로세스에서 다시 만들어진 경우 등)에서는
+     * 꺼져 있던 시스템 콜백을 다시 등록한다.
+     */
+    @Synchronized
+    fun init(context: Context) {
+        if (::appContext.isInitialized) {
+            post { if (enabled) startWatching() }
+            return
+        }
+        appContext = context.applicationContext
+        val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        enabled = prefs.getBoolean(KEY_ENABLED, true)
+        enabledState.value = enabled
+        surroundTag = prefs.getString(KEY_SURROUND, null)?.takeIf { it in SURROUND_TAGS } ?: SURROUND_TAGS.first()
+        audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val thread = HandlerThread("PTubeAudioDiag").apply { start() }
+        handler = Handler(thread.looper)
+        post {
+            loadPersisted()
+            if (enabled) startWatching()
+        }
+    }
+
+    /** 서비스 종료 시 열린 에피소드를 저장하고, 서비스에 딸린 상태를 초기화한 뒤 시스템 콜백을 해제한다. */
+    fun stopWatching() {
+        crossfading = false
+        playing = false
+        post {
+            closeEpisode(SystemClock.elapsedRealtime())
+            compensationOn = false
+            transientFocusLoss = false
+            unregisterCallbacks()
+        }
+    }
+
+    fun setEnabled(value: Boolean) {
+        if (!::appContext.isInitialized) return
+        enabled = value
+        enabledState.value = value
+        appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_ENABLED, value).apply()
+        post {
+            if (value) {
+                record("진단 켜짐")
+                startWatching()
+            } else {
+                closeEpisode(SystemClock.elapsedRealtime())
+                record("진단 꺼짐")
+                unregisterCallbacks()
+            }
+        }
+    }
+
+    fun setSurroundTag(tag: String) {
+        if (!::appContext.isInitialized || tag !in SURROUND_TAGS) return
+        surroundTag = tag
+        appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_SURROUND, tag).apply()
+        post {
+            record("서라운드 설정 표시: $tag")
+            takeSnapshot()
+        }
+    }
+
+    private fun startWatching() {
+        if (callbacksRegistered) return
+        val am = audioManager ?: return
+        val h = handler ?: return
+        // 감시가 꺼져 있던 동안 남은 에피소드는 신호가 비어 있어 판정이 틀리므로 버린다
+        episode = null
+        callbacksRegistered = true
+
+        val cb =
+            object : AudioManager.AudioPlaybackCallback() {
+                override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>) {
+                    onPlaybackConfigs(configs)
+                }
+            }
+        playbackCallback = cb
+        runCatching { am.registerAudioPlaybackCallback(cb, h) }
+            .onFailure { record("재생 감시 등록 실패: ${it.message}") }
+        runCatching { onPlaybackConfigs(am.activePlaybackConfigurations) }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val listener = AudioManager.OnModeChangedListener { mode -> post { record("오디오 모드: ${modeName(mode)}") } }
+            modeListener = listener
+            runCatching { am.addOnModeChangedListener({ h.post(it) }, listener) }
+        }
+
+        if (car == null && AudioDiagCar.isSupported(appContext)) {
+            car = runCatching { AudioDiagCar(appContext) { message -> post { record(message) } }.also { it.start() } }
+                .onFailure { record("차량 API 사용 불가: ${it.javaClass.simpleName}") }
+                .getOrNull()
+        }
+        takeSnapshot()
+        scheduleCheck()
+    }
+
+    private fun unregisterCallbacks() {
+        val am = audioManager ?: return
+        playbackCallback?.let { runCatching { am.unregisterAudioPlaybackCallback(it) } }
+        playbackCallback = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            modeListener?.let { runCatching { am.removeOnModeChangedListener(it) } }
+        }
+        modeListener = null
+        car?.stop()
+        car = null
+        otherPlayers.clear()
+        callbacksRegistered = false
+    }
+
+    // ── 외부 입력(MusicService, 오디오 프로세서) ───────────────────────────
+    // 상태 추적은 진단이 꺼져 있어도 계속하고, 기록만 켜져 있을 때 한다.
+
+    fun onFocusChange(code: Int, state: String) {
+        val now = SystemClock.elapsedRealtime()
+        post {
+            transientFocusLoss =
+                code == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT || code == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
+            if (code > 0) endFocusSignals(now)
+            if (!enabled) return@post
+            synchronized(lock) { focusCounts[code] = (focusCounts[code] ?: 0) + 1 }
+            record("포커스 변경 ${focusName(code)} | $state")
+            if (code < 0) {
+                addSignal(Signal(now, "포커스 ${focusName(code)}", code, null, null))
+                if (callbacksRegistered) openEpisode(now, "포커스 ${focusName(code)}").focusCodes += code
+            }
+        }
+    }
+
+    fun onFocusRequest(result: Int) {
+        val now = SystemClock.elapsedRealtime()
+        val name =
+            when (result) {
+                AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> "승인"
+                AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> "지연"
+                AudioManager.AUDIOFOCUS_REQUEST_FAILED -> "거부"
+                else -> "코드 $result"
+            }
+        post {
+            // 사용자가 직접 재생해 포커스를 다시 얻으면 GAIN 콜백이 오지 않으므로 여기서 손실 상태를 푼다
+            if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                transientFocusLoss = false
+                endFocusSignals(now)
+            }
+            if (enabled) record("포커스 요청 결과: $name")
+        }
+    }
+
+    fun onCompensation(active: Boolean, boostMb: Int) {
+        post {
+            compensationOn = active
+            if (!enabled) return@post
+            record(if (active) "덕킹 보상 켬 (+${boostMb / 100} dB)" else "덕킹 보상 끔")
+            if (active) episode?.compensationApplied = true
+        }
+    }
+
+    fun onCompensationDeferred() = event("덕킹 보상 보류 (크로스페이드 중 — 끝나면 적용)")
+
+    /**
+     * 실제 오디오 경로에 적용된 총 게인. compensationMb 를 뺀 나머지(정규화+기본 부스트)가 바뀌면
+     * 곡 전환 등 덕킹과 무관한 변화로 보고 E 판정을 보류한다.
+     */
+    fun onGainApplied(totalMb: Int, compensationMb: Int, viaEnhancer: Boolean) {
+        enhancerGainMb = if (viaEnhancer) totalMb else 0
+        val now = SystemClock.elapsedRealtime()
+        val path = if (viaEnhancer) "LoudnessEnhancer(오프로드 설정)" else "프로세서"
+        val compensation = if (compensationMb != 0) ", 덕킹 보상 ${formatDb(compensationMb / 100f)} dB 포함" else ""
+        val line = "앱 게인 적용: ${formatDb(totalMb / 100f)} dB ($path$compensation)"
+        post {
+            val nonDuck = totalMb - compensationMb
+            if (lastNonDuckGainMb != null && lastNonDuckGainMb != nonDuck) markNonDuckGainChange(now)
+            lastNonDuckGainMb = nonDuck
+            if (enabled && line != lastGainLogged) {
+                lastGainLogged = line
+                record(line)
+            }
+        }
+    }
+
+    /** 메인 플레이어의 volume (사용자 슬라이더, 음소거, 수면 타이머 등). MusicService 가 메인 플레이어 기준으로만 알린다. */
+    fun setPlayerVolume(volume: Float) {
+        if (volume == playerVolume) return
+        playerVolume = volume
+        val now = SystemClock.elapsedRealtime()
+        post {
+            markNonDuckGainChange(now)
+            if (enabled) record("플레이어 볼륨: ${"%.2f".format(Locale.US, volume)} (${formatDb(volumeDb(volume))} dB)")
+        }
+    }
+
+    fun setPlaying(value: Boolean) {
+        playing = value
+    }
+
+    fun setNavPromptMode(label: String) {
+        if (label == navPromptModeLabel) return
+        navPromptModeLabel = label
+        event("안내음 대응 모드: $label")
+    }
+
+    /** 덕킹 회피 모드에서 -2 를 받고도 멈추지 않고 포커스만 양보함. */
+    fun onYield() {
+        post {
+            if (!enabled) return@post
+            record("덕킹 회피: 포커스만 양보하고 재생 유지")
+            episode?.yielded = true
+        }
+    }
+
+    /** 양보하던 중 끼어들기·안내음 미확인으로 실제로 일시정지함 — 이 에피소드는 회피(R)가 아니라 D 다. */
+    fun onYieldAborted(reason: String) {
+        post {
+            if (!enabled) return@post
+            record("덕킹 회피 중단: $reason → 일시정지")
+            episode?.let {
+                it.yielded = false
+                it.triggers += "회피 중단($reason)"
+            }
+        }
+    }
+
+    /** 크로스페이드 동안에는 두 플레이어가 섞여 게인 판정이 무의미하므로 레벨 프레임을 버린다. */
+    fun setCrossfading(active: Boolean) {
+        crossfading = active
+        event(if (active) "크로스페이드 시작 (레벨 측정 제외)" else "크로스페이드 끝")
+    }
+
+    fun onDeviceVolume(volume: Int, muted: Boolean) = event("기기 볼륨 변경: $volume${if (muted) " (음소거)" else ""} | ${streamVolume()}")
+
+    fun event(message: String) {
+        if (!enabled) return
+        post { record(message) }
+    }
+
+    /** 오디오 프로세서가 100 ms마다 호출한다(오디오 스레드). gainMb 는 프로세서가 실제로 적용한 게인. */
+    fun onLevelFrame(preDb: Float, postDb: Float, gainMb: Int) {
+        if (crossfading) return
+        val now = SystemClock.elapsedRealtime()
+        val gainDb = (gainMb + enhancerGainMb) / 100f + volumeDb(playerVolume)
+        post { pushFrame(now, gainDb, postDb) }
+    }
+
+    /** 사용자가 "방금 소리가 줄었다"고 표시. 방금 닫힌 에피소드가 있으면 그쪽에 붙이고, 없으면 직전 구간을 소급 판정한다. */
+    fun mark(source: String) {
+        if (!enabled) return
+        val now = SystemClock.elapsedRealtime()
+        post {
+            record("마커: 소리 줄어듦 ($source)")
+            val ep = episode
+            when {
+                ep != null -> {
+                    ep.markers++
+                    ep.triggers += "마커"
+                }
+
+                lastClosedId != 0 && now - lastClosedAt <= MARKER_LOOKBACK_MS && signals.none { it.time > lastClosedAt } -> {
+                    val text = "#$lastClosedId 에 마커 추가 — 그 에피소드가 끝나고 ${(now - lastClosedAt) / 1000}초 뒤 '줄어듦' 표시 ($source)"
+                    synchronized(lock) {
+                        episodes.addLast(text)
+                        while (episodes.size > MAX_EPISODES) episodes.removeFirst()
+                    }
+                    record(text)
+                    appendFile(episodeFile(), "$text\n\n")
+                }
+
+                else -> writeRetroEpisode(now, source)
+            }
+        }
+    }
+
+    val analyticsListener: AnalyticsListener =
+        object : AnalyticsListener {
+            override fun onAudioTrackInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                audioTrackConfig: AudioSink.AudioTrackConfig,
+            ) {
+                offloadActual = audioTrackConfig.offload
+                val bytesPerFrame = Integer.bitCount(audioTrackConfig.channelConfig) * bytesPerSample(audioTrackConfig.encoding)
+                val bufferMs =
+                    if (bytesPerFrame > 0 && audioTrackConfig.sampleRate > 0) {
+                        audioTrackConfig.bufferSize * 1000L / (bytesPerFrame.toLong() * audioTrackConfig.sampleRate)
+                    } else {
+                        -1L
+                    }
+                trackInfo =
+                    "rate=${audioTrackConfig.sampleRate} enc=${audioTrackConfig.encoding} " +
+                    "ch=0x${Integer.toHexString(audioTrackConfig.channelConfig)} buffer=${audioTrackConfig.bufferSize}B(~${bufferMs}ms) " +
+                    "offload=${audioTrackConfig.offload}"
+                event("AudioTrack 생성: $trackInfo")
+            }
+
+            override fun onAudioTrackReleased(
+                eventTime: AnalyticsListener.EventTime,
+                audioTrackConfig: AudioSink.AudioTrackConfig,
+            ) {
+                event("AudioTrack 해제")
+            }
+
+            override fun onAudioUnderrun(
+                eventTime: AnalyticsListener.EventTime,
+                bufferSize: Int,
+                bufferSizeMs: Long,
+                elapsedSinceLastFeedMs: Long,
+            ) {
+                event("오디오 언더런 (버퍼 ${bufferSizeMs}ms, 마지막 공급 후 ${elapsedSinceLastFeedMs}ms)")
+            }
+        }
+
+    // ── 다른 플레이어 감시 ────────────────────────────────────────────────
+
+    private val piidRegex = Regex("piid:(\\d+)")
+    private val usageRegex = Regex("usage=(\\S+)")
+    private val contentRegex = Regex("content=(\\S+)")
+
+    private fun onPlaybackConfigs(configs: List<AudioPlaybackConfiguration>) {
+        val now = SystemClock.elapsedRealtime()
+        val seen = HashMap<String, OtherPlayer>()
+        var media = 0
+        configs.forEachIndexed { index, config ->
+            val attrs = config.audioAttributes
+            val attrText = attrs.toString()
+            // 시스템 usage(SAFETY 등)는 getUsage() 가 UNKNOWN 으로 가리지만 toString() 에는 원래 이름이 남는다
+            val usage = usageRegex.find(attrText)?.groupValues?.get(1)
+            if (usage == null || usage in MEDIA_USAGE_NAMES) {
+                media++
+                return@forEachIndexed
+            }
+            val key = piidRegex.find(config.toString())?.groupValues?.get(1) ?: "$usage#$index"
+            val content = contentRegex.find(attrText)?.groupValues?.get(1) ?: "?"
+            seen[key] = otherPlayers[key] ?: OtherPlayer(usage, content, now, deviceOf(config), self = usage == selfTestUsage)
+        }
+
+        for ((key, player) in seen) {
+            if (key in otherPlayers) continue
+            if (player.self) {
+                record("자가 테스트 톤 재생: ${player.usage}${player.device}")
+                episode?.triggers?.add("자가 테스트 톤")
+                continue
+            }
+            record("다른 소리 시작: ${player.usage} (${player.content})${player.device}")
+            addSignal(Signal(now, "다른 소리 ${player.usage}", null, player.usage, key))
+            if (callbacksRegistered) openEpisode(now, "다른 소리 ${player.usage}").usages += player.usage
+        }
+        for ((key, player) in otherPlayers) {
+            if (key in seen) continue
+            record("${if (player.self) "자가 테스트 톤" else "다른 소리"} 끝: ${player.usage} (${now - player.since}ms)")
+            signals.lastOrNull { it.key == key && it.endTime == null }?.endTime = now
+        }
+        otherPlayers.clear()
+        otherPlayers.putAll(seen)
+
+        if (media != mediaPlayerCount) {
+            if (media >= 2 && !crossfading) record("미디어 재생기 ${media}개 동시 활성 (다른 미디어 앱과 겹침 가능)")
+            mediaPlayerCount = media
+        }
+    }
+
+    private fun deviceOf(config: AudioPlaybackConfiguration): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return ""
+        val device = runCatching { config.audioDeviceInfo }.getOrNull() ?: return ""
+        return " → ${deviceName(device)}"
+    }
+
+    // ── 에피소드 ─────────────────────────────────────────────────────────
+
+    private fun openEpisode(now: Long, trigger: String): Episode {
+        val existing = episode
+        if (existing != null) {
+            existing.triggers += trigger
+            existing.lastActive = now
+            return existing
+        }
+        val baseline = framesBetween(now - BASELINE_MS, now)
+        val ep =
+            Episode(
+                id = ++episodeSeq,
+                start = now,
+                startWall = System.currentTimeMillis(),
+                baselineGainDb = baseline.map { it.second }.medianOrNull(),
+                streamVolumeBefore = streamVolume(),
+            )
+        ep.triggers += trigger
+        ep.compensationApplied = compensationOn
+        ep.wasPlaying = playing || crossfading
+        // 시작 직전(기준선 구간)에 곡 전환·볼륨 조작이 있었으면 기준선 자체가 다른 게인이다
+        ep.nonDuckGainChange = lastNonDuckChangeAt >= now - BASELINE_MS
+        episode = ep
+        return ep
+    }
+
+    private val checkRunnable = Runnable { checkEpisode() }
+
+    private fun scheduleCheck() {
+        handler?.apply {
+            removeCallbacks(checkRunnable)
+            postDelayed(checkRunnable, CHECK_INTERVAL_MS)
+        }
+    }
+
+    private fun checkEpisode() {
+        if (!callbacksRegistered) return
+        val ep = episode
+        if (ep != null) {
+            val now = SystemClock.elapsedRealtime()
+            val active = otherPlayers.isNotEmpty() || transientFocusLoss || selfTestRunning
+            if (active) ep.lastActive = now
+            if (now - ep.lastActive >= HANG_MS || now - ep.start >= MAX_EPISODE_MS) {
+                closeEpisode(now)
+            }
+        }
+        pruneSignals()
+        scheduleCheck()
+    }
+
+    private fun closeEpisode(now: Long) {
+        val ep = episode ?: return
+        episode = null
+        lastClosedId = ep.id
+        lastClosedAt = now
+        val measured = ep.frames > 0 && ep.baselineGainDb != null
+        val gainDrop = if (measured) (ep.baselineGainDb - ep.minGainDb).coerceAtLeast(0f) else null
+        val verdict =
+            judge(
+                focusCodes = ep.focusCodes,
+                usages = ep.usages,
+                gainDropDb = gainDrop,
+                wasPlaying = ep.wasPlaying,
+                nonDuckGainChange = ep.nonDuckGainChange,
+                marked = ep.markers > 0,
+                selfTest = ep.selfTest,
+                yielded = ep.yielded,
+                compensated = ep.compensationApplied,
+            )
+        val text =
+            buildString {
+                append("#${ep.id} [${verdict.cls}${levelTag(ep.wasPlaying, measured)}] ${timeFormat.format(Date(ep.startWall))}")
+                append(" (${"%.1f".format(Locale.US, (now - ep.start) / 1000f)}초) | ${contextLine()}\n")
+                append("  트리거: ${ep.triggers.joinToString(", ")}")
+                if (ep.markers > 0) append(" (줄어듦 표시 ${ep.markers}회)")
+                append('\n')
+                append("  포커스: ${if (ep.focusCodes.isEmpty()) "변화 없음" else ep.focusCodes.joinToString(" → ") { focusName(it) }}\n")
+                append("  다른 소리: ${if (ep.usages.isEmpty()) "없음" else ep.usages.joinToString(", ")}\n")
+                append("  앱 게인: ")
+                if (measured) {
+                    append(
+                        "직전 ${formatDb(ep.baselineGainDb)} dB → 구간 ${formatDb(ep.minGainDb)} ~ ${formatDb(ep.maxGainDb)} dB " +
+                            "(최대 감소 ${formatDb(gainDrop!!)} dB)",
+                    )
+                    if (ep.nonDuckGainChange) append(" — 곡 전환/볼륨 조작 포함")
+                } else {
+                    append(noLevelReason(ep.wasPlaying))
+                }
+                append(if (ep.compensationApplied) " | 보상 적용됨" else " | 보상 없음")
+                append('\n')
+                append("  시스템 음량: 전 ${ep.streamVolumeBefore} / 후 ${streamVolume()}\n")
+                append("  판정: ${verdict.meaning}")
+            }
+        storeEpisode(text)
+    }
+
+    private fun writeRetroEpisode(now: Long, source: String) {
+        // 이미 저장된 에피소드의 신호는 다시 세지 않되, 상한(60초)으로 닫힌 뒤에도 이어지던 신호는 포함한다.
+        // 판정에는 마커 직전 10초 안에 살아 있던 신호만 쓴다.
+        val shown =
+            signals.filter {
+                (it.time > lastClosedAt || carriedOver(it)) && (it.endTime ?: now) >= now - MARKER_LOOKBACK_MS
+            }
+        val recent = shown.filter { (it.endTime ?: now) >= now - MARKER_CLASSIFY_MS }
+        val focusCodes = recent.mapNotNull { it.focusCode }
+        val usages = recent.mapNotNull { it.usage }.toCollection(LinkedHashSet())
+        val gains = framesBetween(now - MARKER_CLASSIFY_MS, now).map { it.second }.asReversed()
+        val gainDrop = if (gains.isEmpty()) null else peakToTroughDrop(gains)
+        val wasPlaying = gains.isNotEmpty() || playing || crossfading
+        val verdict =
+            judge(
+                focusCodes = focusCodes,
+                usages = usages,
+                gainDropDb = gainDrop,
+                wasPlaying = wasPlaying,
+                nonDuckGainChange = lastNonDuckChangeAt >= now - MARKER_CLASSIFY_MS,
+                marked = true,
+                selfTest = false,
+                yielded = false,
+                compensated = false,
+            )
+        val text =
+            buildString {
+                append("#${++episodeSeq} [${verdict.cls}${levelTag(wasPlaying, gains.isNotEmpty())}] ${timeFormat.format(Date())} ")
+                append("줄어듦 표시 기준 소급 ($source) | ${contextLine()}\n")
+                append("  직전 30초 신호(참고): ")
+                append(if (shown.isEmpty()) "없음" else shown.joinToString(", ") { "${it.description}(${(now - it.time) / 1000}초 전)" })
+                append('\n')
+                append("  판정에 쓴 직전 10초 신호: ${if (recent.isEmpty()) "없음" else recent.joinToString(", ") { it.description }}\n")
+                append("  앱 게인(직전 10초): ")
+                append(if (gains.isEmpty()) noLevelReason(wasPlaying) else "${formatDb(gains.min())} ~ ${formatDb(gains.max())} dB (최대 감소 ${formatDb(gainDrop ?: 0f)} dB)")
+                append('\n')
+                append("  판정: ${verdict.meaning}")
+            }
+        lastClosedId = episodeSeq
+        lastClosedAt = now
+        storeEpisode(text)
+    }
+
+    /** 시간순 값에서 앞선 최고값 대비 이후 최저값의 차이(감소 방향만). */
+    private fun peakToTroughDrop(values: List<Float>): Float {
+        var peak = Float.NEGATIVE_INFINITY
+        var drop = 0f
+        for (v in values) {
+            if (v > peak) peak = v
+            if (peak - v > drop) drop = peak - v
+        }
+        return drop
+    }
+
+    private class Verdict(val cls: Char, val meaning: String)
+
+    /** 상한(60초) 종료로 닫힌 에피소드에서 이어져 lastClosedAt 이후에도 살아 있던 신호. 영구 LOSS 는 제외. */
+    private fun carriedOver(s: Signal): Boolean =
+        s.time <= lastClosedAt &&
+            s.focusCode != AudioManager.AUDIOFOCUS_LOSS &&
+            (s.endTime?.let { it > lastClosedAt } ?: (s.focusCode != null || s.key in otherPlayers))
+
+    private fun levelTag(wasPlaying: Boolean, measured: Boolean): String =
+        when {
+            !wasPlaying -> "·재생안함"
+            !measured -> "·측정불가"
+            else -> ""
+        }
+
+    private fun judge(
+        focusCodes: Collection<Int>,
+        usages: Collection<String>,
+        gainDropDb: Float?,
+        wasPlaying: Boolean,
+        nonDuckGainChange: Boolean,
+        marked: Boolean,
+        selfTest: Boolean,
+        yielded: Boolean,
+        compensated: Boolean,
+    ): Verdict {
+        val playing = gainDropDb != null
+        val appDrop = gainDropDb != null && gainDropDb >= GAIN_DROP_THRESHOLD_DB
+        val appDropNote =
+            when {
+                appDrop && nonDuckGainChange -> " (앱 게인 변화는 곡 전환/볼륨 조작 때문일 수 있어 판단 보류)"
+                appDrop -> " (앱 게인도 ${formatDb(gainDropDb)} dB 줄어듦 — 함께 확인 필요)"
+                else -> ""
+            }
+        val notPlaying =
+            if (wasPlaying) {
+                " (크로스페이드/오프로드 중이라 앱 출력 게인은 측정 못 함)"
+            } else {
+                " (음악이 재생 중이 아니어서 앱 출력은 확인 못 함)"
+            }
+        return when {
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK in focusCodes ->
+                Verdict('C', "차가 앱에 덕킹(CAN_DUCK)을 알려줌 → 기존 보상 기능이 동작하는 경로")
+
+            yielded -> {
+                val heard =
+                    if (marked) {
+                        "그런데 '줄어듦 표시'가 있음 → 차량이 포커스와 무관하게 줄이는 것(덕킹 회피로는 해결 안 됨)"
+                    } else {
+                        "'줄어듦 표시'가 없으면 회피 성공으로 볼 수 있음"
+                    }
+                val source = if (usages.isEmpty()) "" else " (${usages.joinToString()})"
+                Verdict('R', "덕킹 회피 동작: 안내음$source 동안 포커스만 양보하고 음악은 계속 재생. $heard")
+            }
+
+            focusCodes.any { it == AudioManager.AUDIOFOCUS_LOSS || it == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT } ->
+                Verdict('D', "포커스 일시 손실/손실 → 덕킹이 아니라 일시정지 경로")
+
+            usages.isNotEmpty() -> {
+                val base = "Android 안내음/경고음(${usages.joinToString()})이 재생됨 → 차량이 이 신호로 음악을 낮추는 경로. 앱이 감지 가능(보상 후보)"
+                val heard = if (marked) "" else " — 실제로 작아졌는지는 '줄어듦 표시'가 없어 미확인"
+                Verdict('B', base + heard + (if (playing) appDropNote else notPlaying))
+            }
+
+            selfTest -> {
+                val note =
+                    if (compensated) {
+                        " (볼륨 보상이 적용된 상태 — 차량 덕킹 자체를 보려면 대응 모드를 '차량 기본'으로 두고 비교)"
+                    } else {
+                        ""
+                    }
+                Verdict('T', "자가 테스트 톤 — 이 동안 음악이 작아졌다면 Android 덕킹 경로가 차량에서 동작함. 서라운드 설정별로 비교하세요$note")
+            }
+
+            appDrop && !nonDuckGainChange ->
+                Verdict('E', "앱 출력 게인이 ${formatDb(gainDropDb)} dB 줄어듦 → 앱 쪽 원인")
+
+            else -> {
+                val base = "Android 쪽 신호 없음"
+                val detail =
+                    if (!playing) notPlaying else " + 앱 출력 그대로 → 차량(앰프/DSP) 내부에서 줄인 것으로 추정. 앱이 감지·보상할 수 없음$appDropNote"
+                Verdict('A', base + detail)
+            }
+        }
+    }
+
+    private fun noLevelReason(wasPlaying: Boolean): String =
+        when {
+            offloadActual == true -> "오프로드 재생이라 앱 게인 측정 불가"
+            wasPlaying -> "재생 중이지만 레벨 데이터 없음(크로스페이드 등)"
+            else -> "재생 중 아님(레벨 데이터 없음)"
+        }
+
+    private fun contextLine(): String =
+        "서라운드=$surroundTag 대응=$navPromptModeLabel 기어=${car?.gear ?: "?"} 상태=${car?.driving ?: "?"} 오프로드=${offloadActual ?: "?"}"
+
+    private fun storeEpisode(text: String) {
+        synchronized(lock) {
+            episodes.addLast(text)
+            while (episodes.size > MAX_EPISODES) episodes.removeFirst()
+        }
+        record("에피소드 저장: ${text.lineSequence().first()}")
+        appendFile(episodeFile(), "$text\n\n")
+    }
+
+    private fun markNonDuckGainChange(now: Long) {
+        lastNonDuckChangeAt = now
+        episode?.nonDuckGainChange = true
+    }
+
+    // ── 레벨 프레임 ──────────────────────────────────────────────────────
+
+    private fun pushFrame(time: Long, gainDb: Float, postDb: Float) {
+        frameTime[frameHead] = time
+        frameGainDb[frameHead] = gainDb
+        framePostDb[frameHead] = postDb
+        frameHead = (frameHead + 1) % LEVEL_FRAMES
+        if (frameCount < LEVEL_FRAMES) frameCount++
+        episode?.let { ep ->
+            ep.wasPlaying = true
+            ep.frames++
+            if (gainDb < ep.minGainDb) ep.minGainDb = gainDb
+            if (gainDb > ep.maxGainDb) ep.maxGainDb = gainDb
+        }
+    }
+
+    /** [from, to] 구간 프레임을 최신 → 과거 순으로 (time, gainDb) 로 돌려준다. */
+    private fun framesBetween(from: Long, to: Long): List<Pair<Long, Float>> {
+        val result = ArrayList<Pair<Long, Float>>()
+        for (i in 0 until frameCount) {
+            val idx = (frameHead - 1 - i + LEVEL_FRAMES) % LEVEL_FRAMES
+            val t = frameTime[idx]
+            if (t < from) break
+            if (t <= to) result += t to frameGainDb[idx]
+        }
+        return result
+    }
+
+    private fun List<Float>.medianOrNull(): Float? = if (isEmpty()) null else sorted()[size / 2]
+
+    private fun addSignal(signal: Signal) {
+        signals.addLast(signal)
+        pruneSignals()
+    }
+
+    private fun endFocusSignals(now: Long) {
+        signals.filter { it.focusCode != null && it.endTime == null }.forEach { it.endTime = now }
+    }
+
+    private fun pruneSignals() {
+        val limit = SystemClock.elapsedRealtime() - SIGNAL_KEEP_MS
+        while (signals.isNotEmpty() && (signals.first().endTime ?: Long.MAX_VALUE) < limit) signals.removeFirst()
+        while (signals.size > 500) signals.removeFirst()
+    }
+
+    // ── 자가 덕킹 테스트 ──────────────────────────────────────────────────
+
+    /**
+     * 앱이 직접 내비 안내(또는 알림음) usage 로 짧은 톤을 내서 Android 덕킹 경로를 재현한다.
+     * 화면에 보이는 Activity 에서 호출해야 한다(Android 15+ 포커스 요청 제한).
+     */
+    fun runSelfDuckTest(navigation: Boolean, onDone: (String) -> Unit) {
+        val am = audioManager ?: return onDone("진단이 초기화되지 않았습니다")
+        if (!enabled) return onDone("진단 기록을 먼저 켜 주세요")
+        if (!selfTestInFlight.compareAndSet(false, true)) return onDone("이미 테스트 중입니다")
+        val usage = if (navigation) AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE else AudioAttributes.USAGE_ASSISTANCE_SONIFICATION
+        val usageName = if (navigation) "USAGE_ASSISTANCE_NAVIGATION_GUIDANCE" else "USAGE_ASSISTANCE_SONIFICATION"
+        val content = if (navigation) AudioAttributes.CONTENT_TYPE_SPEECH else AudioAttributes.CONTENT_TYPE_SONIFICATION
+        val label = if (navigation) "내비 안내" else "알림음"
+        Thread({
+            val attrs = AudioAttributes.Builder().setUsage(usage).setContentType(content).build()
+            val focusRequest =
+                AudioFocusRequest
+                    .Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(attrs)
+                    .setOnAudioFocusChangeListener { }
+                    .build()
+            val start = SystemClock.elapsedRealtime()
+            post {
+                selfTestRunning = true
+                selfTestUsage = usageName
+                record("자가 테스트 시작: $label")
+                if (callbacksRegistered) openEpisode(start, "자가 테스트($label)").selfTest = true
+            }
+            val result = am.requestAudioFocus(focusRequest)
+            val granted = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            post { record("자가 테스트 포커스 요청: ${if (granted) "승인" else "코드 $result"}") }
+            var track: AudioTrack? = null
+            var completed = false
+            val outcome =
+                if (!granted) {
+                    "자가 테스트 중단 — 포커스가 승인되지 않았습니다(코드 $result)"
+                } else {
+                    runCatching {
+                        SystemClock.sleep(300)
+                        track = buildTone(attrs).also { it.play() }
+                        SystemClock.sleep(TONE_MS + 300L)
+                        completed = true
+                        "자가 테스트($label) 완료 — 음악이 작아졌는지, 서라운드 설정별로 다른지 확인하세요"
+                    }.getOrElse { "자가 테스트 실패: ${it.message}" }
+                }
+            runCatching { track?.stop() }
+            runCatching { track?.release() }
+            SystemClock.sleep(200)
+            am.abandonAudioFocusRequest(focusRequest)
+            post {
+                selfTestRunning = false
+                selfTestUsage = null
+                // 톤을 못 낸 테스트는 비교 자료가 아니므로 저장하지 않는다(그사이 실제 신호가 섞였으면 남긴다)
+                val ep = episode
+                if (!completed && ep != null && ep.selfTest && ep.usages.isEmpty() && ep.focusCodes.isEmpty()) episode = null
+                record(outcome)
+            }
+            selfTestInFlight.set(false)
+            onDone(outcome)
+        }, "PTubeSelfDuckTest").start()
+    }
+
+    private fun buildTone(attrs: AudioAttributes): AudioTrack {
+        val samples = TONE_RATE * TONE_MS / 1000
+        val fade = TONE_RATE / 50
+        val pcm = ShortArray(samples)
+        for (i in 0 until samples) {
+            val envelope = minOf(1.0, i / fade.toDouble(), (samples - i) / fade.toDouble())
+            val freq = if (i < samples / 2) 880.0 else 660.0
+            pcm[i] = (sin(2.0 * PI * freq * i / TONE_RATE) * envelope * 0.2 * Short.MAX_VALUE).toInt().toShort()
+        }
+        val track =
+            AudioTrack
+                .Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(
+                    AudioFormat
+                        .Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(TONE_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build(),
+                ).setTransferMode(AudioTrack.MODE_STATIC)
+                .setBufferSizeInBytes(samples * 2)
+                .build()
+        track.write(pcm, 0, samples)
+        return track
+    }
+
+    // ── 환경 스냅샷 ──────────────────────────────────────────────────────
+
+    fun requestSnapshot() =
+        post {
+            takeSnapshot()
+            record("환경 스냅샷 갱신")
+        }
+
+    private fun takeSnapshot() {
+        val am = audioManager ?: return
+        val text =
+            buildString {
+                append("기기: ${Build.MANUFACTURER} ${Build.MODEL} / Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})\n")
+                append("빌드: ${Build.DISPLAY}\n")
+                append("앱: ${BuildConfig.VERSION_NAME} (${BuildConfig.ARCHITECTURE})\n")
+                append("서라운드 표시: $surroundTag\n")
+                append("고정 볼륨: ${am.isVolumeFixed} | ${streamVolume()} | 모드: ${modeName(am.mode)}\n")
+                append(
+                    "출력 샘플레이트: ${am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)}, " +
+                        "버퍼 프레임: ${am.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)}\n",
+                )
+                append("앱 AudioTrack: $trackInfo | 실제 오프로드: ${offloadActual ?: "?"}\n")
+                append("출력 장치:\n")
+                am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).forEach { append("  - ${deviceName(it)}\n") }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val routes =
+                        listOf(
+                            "음악" to AudioAttributes.USAGE_MEDIA,
+                            "내비" to AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE,
+                            "알림음" to AudioAttributes.USAGE_ASSISTANCE_SONIFICATION,
+                        )
+                    routes.forEach { (name, usage) ->
+                        val attrs = AudioAttributes.Builder().setUsage(usage).build()
+                        val devices = runCatching { am.getAudioDevicesForAttributes(attrs) }.getOrNull()
+                        append("  $name 경로: ${devices?.joinToString { deviceName(it) } ?: "조회 불가"}\n")
+                    }
+                }
+                val effects = runCatching { AudioEffect.queryEffects() }.getOrNull()
+                append("시스템 오디오 이펙트: ${effects?.joinToString { "${it.name}(${it.implementor})" } ?: "조회 불가"}\n")
+                car?.let { append("차량 오디오 기능: ${it.audioFeatureSummary()}\n") }
+                append("차량 상태: 기어=${car?.gear ?: "?"}, 주행=${car?.driving ?: "?"}")
+            }
+        synchronized(lock) { snapshot = text }
+    }
+
+    // ── 리포트/내보내기 ───────────────────────────────────────────────────
+
+    fun episodeTexts(): List<String> = synchronized(lock) { episodes.toList().asReversed() }
+
+    fun recentEvents(limit: Int = 300): List<String> = synchronized(lock) { events.toList().takeLast(limit) }
+
+    private val headerRegex = Regex("^#\\d+ \\[([A-ETR])(·재생안함|·측정불가)?\\]")
+    private val surroundRegex = Regex("서라운드=(\\S+)")
+    private val modeRegex = Regex("대응=(\\S+)")
+
+    /** 저장된 에피소드 목록에서 판정 등급 × 서라운드 표를 만든다(재생 중이던 에피소드만). */
+    fun summaryText(): String {
+        val eps = synchronized(lock) { episodes.toList() }
+        val table = sortedMapOf<String, MutableMap<Char, Int>>()
+        var notPlaying = 0
+        for (text in eps) {
+            val header = headerRegex.find(text) ?: continue
+            if (header.groupValues[2] == "·재생안함") {
+                notPlaying++
+                continue
+            }
+            val cls = header.groupValues[1].first()
+            val surround = surroundRegex.find(text)?.groupValues?.get(1) ?: "?"
+            val mode = modeRegex.find(text)?.groupValues?.get(1) ?: "끔"
+            val row = table.getOrPut("서라운드=$surround 대응=$mode") { sortedMapOf() }
+            row[cls] = (row[cls] ?: 0) + 1
+        }
+        if (table.isEmpty()) return "집계: 음악 재생 중 기록된 에피소드 없음 (재생 안 할 때 ${notPlaying}건)"
+        return buildString {
+            append("집계(음악 재생 중, 서라운드·대응 모드별):\n")
+            table.forEach { (key, row) ->
+                append("  $key: ${row.entries.joinToString(" ") { "${it.key}=${it.value}" }}\n")
+            }
+            append("  (재생 안 할 때 ${notPlaying}건 별도)")
+        }
+    }
+
+    fun buildReport(): String {
+        val (eps, evs, snap, focus) =
+            synchronized(lock) {
+                ReportParts(episodes.toList().asReversed(), events.toList(), snapshot, focusCounts.toMap())
+            }
+        return buildString {
+            append("PTubeMusic 오디오 진단 리포트 — ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())}\n\n")
+            append("[판정 기준]\n")
+            append("A=Android 신호 없음(차량 내부 감쇠) B=Android 안내음/경고음 감지(보상 후보) C=CAN_DUCK 수신 ")
+            append("D=포커스 손실(일시정지) E=앱 게인 감소(앱 원인) T=자가 테스트 R=덕킹 회피 동작\n\n")
+            append("[환경]\n$snap\n\n")
+            append("[${summaryText()}]\n")
+            append("포커스 콜백(이번 앱 실행): ${if (focus.isEmpty()) "없음" else focus.entries.joinToString { "${focusName(it.key)}=${it.value}" }}\n\n")
+            append("[에피소드 — 최신순, 이전 실행 포함]\n")
+            if (eps.isEmpty()) append("(없음)\n") else eps.forEach { append(it).append("\n\n") }
+            append("\n[이벤트 기록]\n")
+            evs.forEach { append(it).append('\n') }
+        }
+    }
+
+    private data class ReportParts(
+        val episodes: List<String>,
+        val events: List<String>,
+        val snapshot: String,
+        val focus: Map<Int, Int>,
+    )
+
+    /** 다운로드 폴더(Download/PTube)에 리포트를 저장하고 경로 설명을 돌려준다. */
+    fun exportToDownloads(context: Context): String {
+        val name = "audio-diag-${fileStampFormat.format(Date())}.txt"
+        val report = buildReport()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val dir = context.getExternalFilesDir(null) ?: return "저장 실패: 저장소 없음"
+            File(dir, name).writeText(report)
+            return "${dir.absolutePath}/$name"
+        }
+        val values =
+            ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/PTube")
+            }
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return "저장 실패: 파일 생성 불가"
+        resolver.openOutputStream(uri)?.use { it.write(report.toByteArray()) } ?: return "저장 실패: 쓰기 불가"
+        return "Download/PTube/$name"
+    }
+
+    fun clear() =
+        post {
+            synchronized(lock) {
+                events.clear()
+                episodes.clear()
+                focusCounts.clear()
+            }
+            signals.clear()
+            lastClosedId = 0
+            lastClosedAt = Long.MIN_VALUE
+            runCatching { eventFile().delete() }
+            runCatching { episodeFile().delete() }
+            record("기록 비움")
+        }
+
+    // ── 기록/파일 ─────────────────────────────────────────────────────────
+
+    private fun record(message: String) {
+        val line = "${timeFormat.format(Date())} $message"
+        synchronized(lock) {
+            events.addLast(line)
+            while (events.size > MAX_EVENTS) events.removeFirst()
+        }
+        appendFile(eventFile(), line + "\n")
+    }
+
+    private fun diagDir(): File = File(appContext.filesDir, "audio_diag").apply { mkdirs() }
+
+    private fun eventFile() = File(diagDir(), "events.log")
+
+    private fun episodeFile() = File(diagDir(), "episodes.log")
+
+    private fun appendFile(file: File, text: String) {
+        runCatching {
+            if (file.length() > FILE_LIMIT_BYTES) {
+                val old = File(file.parentFile, file.name + ".old")
+                old.delete()
+                file.renameTo(old)
+            }
+            file.appendText(text)
+        }
+    }
+
+    private fun loadPersisted() {
+        runCatching {
+            val lines = eventFile().takeIf { it.exists() }?.readLines().orEmpty()
+            val eps =
+                episodeFile()
+                    .takeIf { it.exists() }
+                    ?.readText()
+                    ?.split("\n\n")
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotEmpty() }
+                    .orEmpty()
+            synchronized(lock) {
+                lines.takeLast(MAX_EVENTS).forEach { events.addLast(it) }
+                eps.takeLast(MAX_EPISODES).forEach { episodes.addLast(it) }
+            }
+            episodeSeq = eps.mapNotNull { Regex("^#(\\d+)").find(it)?.groupValues?.get(1)?.toIntOrNull() }.maxOrNull() ?: 0
+        }
+        record("--- 진단 시작 (앱 프로세스 시작) ---")
+    }
+
+    private fun post(block: () -> Unit) {
+        handler?.post { runCatching(block) }
+    }
+
+    // ── 표시용 이름 ───────────────────────────────────────────────────────
+
+    private fun volumeDb(volume: Float): Float = if (volume > 0f) 20f * log10(volume) else -99f
+
+    private fun streamVolume(): String {
+        val am = audioManager ?: return "?"
+        return runCatching {
+            "음악 볼륨 ${am.getStreamVolume(AudioManager.STREAM_MUSIC)}/${am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)}"
+        }.getOrDefault("?")
+    }
+
+    private fun focusName(code: Int): String =
+        when (code) {
+            AudioManager.AUDIOFOCUS_GAIN -> "GAIN(+1)"
+            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT -> "GAIN_TRANSIENT(+2)"
+            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK -> "GAIN_MAY_DUCK(+3)"
+            AudioManager.AUDIOFOCUS_LOSS -> "LOSS(-1)"
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> "LOSS_TRANSIENT(-2)"
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> "CAN_DUCK(-3)"
+            else -> "코드($code)"
+        }
+
+    private fun modeName(mode: Int): String =
+        when (mode) {
+            AudioManager.MODE_NORMAL -> "일반"
+            AudioManager.MODE_RINGTONE -> "벨소리"
+            AudioManager.MODE_IN_CALL -> "통화"
+            AudioManager.MODE_IN_COMMUNICATION -> "VoIP 통화"
+            else -> "모드($mode)"
+        }
+
+    private fun deviceName(device: AudioDeviceInfo): String {
+        val type =
+            when (device.type) {
+                AudioDeviceInfo.TYPE_BUS -> "BUS"
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "내장스피커"
+                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "블루투스A2DP"
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "블루투스SCO"
+                AudioDeviceInfo.TYPE_USB_DEVICE -> "USB"
+                AudioDeviceInfo.TYPE_TELEPHONY -> "전화"
+                else -> "type${device.type}"
+            }
+        val address = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) device.address else ""
+        val channels = device.channelCounts.takeIf { it.isNotEmpty() }?.joinToString("/")?.let { " ch=$it" } ?: ""
+        return "$type${if (address.isNotEmpty()) "($address)" else ""}$channels"
+    }
+
+    private fun bytesPerSample(encoding: Int): Int =
+        when (encoding) {
+            AudioFormat.ENCODING_PCM_16BIT -> 2
+            AudioFormat.ENCODING_PCM_24BIT_PACKED -> 3
+            AudioFormat.ENCODING_PCM_32BIT, AudioFormat.ENCODING_PCM_FLOAT -> 4
+            AudioFormat.ENCODING_PCM_8BIT -> 1
+            else -> 0
+        }
+
+    private fun formatDb(value: Float): String = "%+.1f".format(Locale.US, value)
+}

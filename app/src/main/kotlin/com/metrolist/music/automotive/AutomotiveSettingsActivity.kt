@@ -733,51 +733,13 @@ private fun SettingsScreen(
                 }
             }
 
-            // 네비 덕킹 보상 부스트 카드
+            // 안내음(티맵 경고 등) 대응 카드
             Spacer(modifier = Modifier.height(16.dp))
+            NavPromptModeCard(onSelectDuckBoost = onSelectDuckBoost)
 
-            val initialDuckBoost = remember {
-                context.dataStore.get(com.metrolist.music.constants.DuckBoostDbKey,
-                    com.metrolist.music.constants.DEFAULT_DUCK_BOOST_DB)
-            }
-            var duckBoostValue by remember { mutableStateOf(initialDuckBoost.toFloat()) }
-
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant
-                ),
-                shape = RoundedCornerShape(16.dp)
-            ) {
-                Column(
-                    modifier = Modifier.padding(24.dp)
-                ) {
-                    Text(
-                        text = "네비 안내 중 볼륨 보상",
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-
-                    Spacer(modifier = Modifier.height(4.dp))
-
-                    Text(
-                        text = "현재: +${duckBoostValue.toInt()} dB — 네비 음성·경고음이 나와 차량이 음악 소리를 낮추는 동안, 그만큼 음악을 키워서 상쇄합니다 (0 = 보상 없음)",
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    Slider(
-                        value = duckBoostValue,
-                        onValueChange = { duckBoostValue = it },
-                        onValueChangeFinished = { onSelectDuckBoost(duckBoostValue.toInt()) },
-                        valueRange = 0f..20f,
-                        steps = 19, // 0~20 정수 단위
-                    )
-                }
-            }
+            // 오디오 진단 카드 (경고음 때 음악이 작아지는 원인 기록)
+            Spacer(modifier = Modifier.height(16.dp))
+            AudioDiagCard()
 
             // 로그 카드 (차량에서 logcat 대신 사용)
             Spacer(modifier = Modifier.height(16.dp))

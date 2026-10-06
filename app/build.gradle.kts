@@ -100,6 +100,8 @@ abstract class GenerateProtoTask : DefaultTask() {
 android {
     namespace = "com.metrolist.music"
     compileSdk = 37
+    // 오디오 진단의 기어·주행 상태 조회용 (차량에만 있는 선택 라이브러리, 매니페스트 required=false)
+    useLibrary("android.car")
 
     defaultConfig {
         applicationId = applicationIdOverride ?: baseApplicationId
