@@ -43,11 +43,11 @@ object YTPlayerUtils {
 
     private val poTokenGenerator = PoTokenGenerator()
 
-    // Track videoIds whose WEB_REMIX stream URL 403'd on the ExoPlayer GET, so the next resolution
-    // falls through to the fallback clients instead of skipping HEAD validation and looping.
-    private val webRemixFailedIds = java.util.Collections.newSetFromMap(
-        java.util.concurrent.ConcurrentHashMap<String, Boolean>(),
-    )
+    private const val WEB_REMIX_FAILURE_TTL_MS = 5 * 60 * 1000L
+
+    // Temporarily skip WEB_REMIX after its stream is rejected so refresh can fall through without
+    // permanently pinning a video to fallback clients after a transient CDN failure.
+    private val webRemixFailures = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     // "원본 URL이 n-변환 없이 유효" 판정이 연속 성공한 횟수. 이 판정은 곡이 아니라 player.js
     // 세대에 따라 일정하므로, 스트릭이 차면 곡마다 하던 HEAD 검증을 생략한다(왕복 1회 절약).
@@ -56,8 +56,17 @@ object YTPlayerUtils {
     private const val TRUSTED_VALID_STREAK = 3
 
     fun markWebRemixFailed(videoId: String) {
-        webRemixFailedIds.add(videoId)
+        webRemixFailures[videoId] = System.currentTimeMillis()
         consecutiveValidOriginalUrls.set(0)
+    }
+
+    private fun hasRecentWebRemixFailure(videoId: String): Boolean {
+        val failedAt = webRemixFailures[videoId] ?: return false
+        if ((System.currentTimeMillis() - failedAt) !in 0 until WEB_REMIX_FAILURE_TTL_MS) {
+            webRemixFailures.remove(videoId, failedAt)
+            return false
+        }
+        return true
     }
 
     /**
@@ -66,7 +75,7 @@ object YTPlayerUtils {
      * again instead of staying pinned to a lower fallback client for the rest of the process.
      */
     fun clearWebRemixFailures() {
-        webRemixFailedIds.clear()
+        webRemixFailures.clear()
         consecutiveValidOriginalUrls.set(0)
     }
 
@@ -132,6 +141,7 @@ object YTPlayerUtils {
         // 스트림 URL을 얻은 클라이언트의 UA를 재생 요청까지 전달한다.
         val streamUserAgent: String? = null,
         val streamClient: String = "unknown",
+        val streamHeaders: Map<String, String> = emptyMap(),
     )
     /**
      * Custom player response intended to use for playback.
@@ -247,11 +257,11 @@ object YTPlayerUtils {
         // 1순위가 아니면, 로그인 프리미엄의 고음질(itag 774)을 못 받고 저음질 클라이언트로 떨어진다.
         // MAIN_CLIENT를 맨 앞에 넣어 itag 774를 먼저 시도한다(우리 고음질 요구사항). 나머지는 폴백 유지.
         //
-        // 단, 이 videoId가 이미 WEB_REMIX에서 403난 적이 있으면(webRemixFailedIds) MAIN_CLIENT를
+        // 단, 이 videoId가 최근(5분) WEB_REMIX에서 403난 적이 있으면(webRemixFailures) MAIN_CLIENT를
         // 앞에 넣지 않는다. 넣으면 재생 재시도마다 또 WEB_REMIX를 먼저 시도→또 403→재해석 루프가
         // 돌아 로딩이 크게 느려진다. 이 경우엔 전략이 준 폴백 순서를 그대로 써서 바로 폴백한다.
         val resolvedClients = fallbackStrategy.resolveClients(effectiveHints)
-        val webRemixAlreadyFailed = webRemixFailedIds.contains(videoId)
+        val webRemixAlreadyFailed = hasRecentWebRemixFailure(videoId)
         val streamClients = when {
             webRemixAlreadyFailed -> resolvedClients.filter { it != MAIN_CLIENT }
             resolvedClients.firstOrNull() == MAIN_CLIENT -> resolvedClients
@@ -264,7 +274,9 @@ object YTPlayerUtils {
         var bestFallbackResponse: PlayerResponse? = null
         var bestFallbackClient: String? = null
         var bestFallbackUserAgent: String? = null
+        var bestFallbackHeaders: Map<String, String> = emptyMap()
         var successClient: String? = null
+        var successHeaders: Map<String, String> = emptyMap()
 
         val hasHighQuality = mainPlayerResponse?.streamingData?.adaptiveFormats?.any { it.audioQuality == "AUDIO_QUALITY_HIGH" } == true
 
@@ -284,6 +296,11 @@ object YTPlayerUtils {
             }
             if (disabledClientName in disabledStreamClients) {
                 Timber.tag(logTag).d("Skipping client ${client.clientName} - disabled in stream sources")
+                continue
+            }
+
+            if (client.clientName == "WEB_REMIX" && hasRecentWebRemixFailure(videoId)) {
+                Timber.tag(logTag).d("Skipping WEB_REMIX after a rejected stream for $videoId")
                 continue
             }
 
@@ -436,7 +453,7 @@ object YTPlayerUtils {
                     if (trustOriginalUrl) {
                         Timber.tag(TAG).d("Skipping HEAD validation (valid-URL streak=${consecutiveValidOriginalUrls.get()})")
                         streamAlreadyValidated = true
-                    } else if (validateStatus(streamUrl, currentClient.userAgent)) {
+                    } else if (validateStatus(streamUrl, currentClient.streamHeaders())) {
                         Timber.tag(TAG).d("Original URL already valid — skipping n-transform")
                         if (currentClient == MAIN_CLIENT) consecutiveValidOriginalUrls.incrementAndGet()
                         streamAlreadyValidated = true
@@ -521,6 +538,7 @@ object YTPlayerUtils {
                         bestFallbackResponse = streamPlayerResponse
                         bestFallbackClient = currentClient.clientName
                         bestFallbackUserAgent = currentClient.userAgent
+                        bestFallbackHeaders = currentClient.streamHeaders()
                     }
                     continue
                 }
@@ -531,29 +549,37 @@ object YTPlayerUtils {
                     Timber.tag(TAG)
                         .i("Playback: client=${currentClient.clientName}, videoId=$videoId")
                     successClient = currentClient.clientName
+                    successHeaders = currentClient.streamHeaders()
                     break
                 }
 
                 // WEB_REMIX authenticated CDN URLs can 403 on HEAD yet serve fine on the byte-range
                 // GET that ExoPlayer makes. Skip HEAD validation for the main client and let ExoPlayer
-                // try directly, UNLESS this videoId already 403'd on GET (markWebRemixFailed) — then
-                // fall through to the fallback clients. Saves a validateStatus round-trip per resolve.
+                // try directly. WEB_REMIX streams that recently failed are filtered out of the client
+                // order before this point. UGC/podcast URLs are still validated (they 403 more often).
+                // Saves a validateStatus round-trip per resolve.
+                val isUgcOrPodcast = musicVideoType == "MUSIC_VIDEO_TYPE_UGC" ||
+                    musicVideoType?.contains("PODCAST") == true ||
+                    musicVideoType == null
+
                 if (currentClient.clientName == "WEB_REMIX" &&
-                    !webRemixFailedIds.contains(videoId)
+                    !isUgcOrPodcast
                 ) {
                     Timber.tag(logTag).d("WEB_REMIX — skipping HEAD validation, letting ExoPlayer try directly")
                     Timber.tag(TAG).i("Playback: client=${currentClient.clientName}, videoId=$videoId")
                     successClient = currentClient.clientName
+                    successHeaders = currentClient.streamHeaders()
                     break
                 }
 
                 // n-변환 스킵 판정에서 이미 검증됐으면 같은 URL을 다시 HEAD로 검증하지 않는다 (~1.5초 절약)
-                if (streamAlreadyValidated || validateStatus(streamUrl, currentClient.userAgent)) {
+                if (streamAlreadyValidated || validateStatus(streamUrl, currentClient.streamHeaders())) {
                     // working stream found
                     Timber.tag(logTag).d("Stream validated successfully with client: ${currentClient.clientName}")
                     // Log for release builds
                     Timber.tag(TAG).i("Playback: client=${currentClient.clientName}, videoId=$videoId")
                     successClient = currentClient.clientName
+                    successHeaders = currentClient.streamHeaders()
                     break
                 } else {
                     Timber.tag(logTag).d("Stream validation failed for client: ${currentClient.clientName}")
@@ -589,6 +615,7 @@ object YTPlayerUtils {
             streamExpiresInSeconds = bestFallbackExpiry
             streamPlayerResponse = bestFallbackResponse
             successClient = bestFallbackClient
+            successHeaders = bestFallbackHeaders
             // 폴백 스트림을 채택하면 UA도 해당 클라이언트의 것으로 맞춘다
             streamUserAgent = bestFallbackUserAgent
         }
@@ -690,6 +717,7 @@ object YTPlayerUtils {
             streamExpiresInSeconds,
             streamUserAgent,
             streamClient = successClient ?: "unknown",
+            streamHeaders = successHeaders,
         )
     }.onFailure { e ->
         println("[PLAYBACK_DEBUG] EXCEPTION during playback for videoId=$videoId: ${e::class.simpleName}: ${e.message}")
@@ -824,16 +852,21 @@ object YTPlayerUtils {
      * If this returns true the url is likely to work.
      * If this returns false the url might cause an error during playback.
      */
-    private fun validateStatus(url: String, userAgent: String? = null): Boolean {
+    private fun validateStatus(
+        url: String,
+        requestHeaders: Map<String, String>,
+    ): Boolean {
         Timber.tag(logTag).d("Validating stream URL status")
         try {
             val requestBuilder = okhttp3.Request.Builder()
                 .head()
                 .url(url)
 
-            // googlevideo는 URL 발급 클라이언트와 UA가 다르면 403을 줄 수 있으므로
-            // 해당 클라이언트의 UA로 검증한다.
-            userAgent?.let { requestBuilder.header("User-Agent", it) }
+            // googlevideo는 URL 발급 클라이언트와 헤더(UA·Origin·Referer)가 다르면 403을 줄 수 있으므로
+            // 해당 클라이언트의 헤더로 검증한다.
+            requestHeaders.forEach { (name, value) ->
+                requestBuilder.header(name, value)
+            }
 
             // Add authentication cookie for privately owned tracks
             YouTube.cookie?.let { cookie ->
@@ -851,6 +884,31 @@ object YTPlayerUtils {
         }
         return false
     }
+
+    private fun YouTubeClient.streamHeaders(): Map<String, String> =
+        buildMap {
+            put("User-Agent", userAgent)
+            put("Accept", "*/*")
+            put("Accept-Language", "en-US,en;q=0.9")
+
+            when (clientName) {
+                "WEB_REMIX" -> {
+                    put("Referer", "https://music.youtube.com/")
+                    put("Origin", "https://music.youtube.com")
+                }
+
+                "WEB_CREATOR" -> {
+                    put("Referer", "https://studio.youtube.com/")
+                    put("Origin", "https://studio.youtube.com")
+                }
+
+                else -> {
+                    put("Referer", "https://www.youtube.com/")
+                    put("Origin", "https://www.youtube.com")
+                }
+            }
+        }
+
     data class SignatureTimestampResult(
         val timestamp: Int?,
         val isAgeRestricted: Boolean
