@@ -241,6 +241,20 @@ internal fun AudioDiagCard() {
                 ) { Text("비우기", fontSize = 14.sp) }
             }
 
+            if (AudioDiag.canUpload) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Button(
+                    onClick = {
+                        status = "서버로 올리는 중…"
+                        scope.launch {
+                            status = withContext(Dispatchers.IO) { AudioDiag.uploadReport() }
+                            refreshSoon()
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().height(56.dp),
+                ) { Text("서버로 올리기 (진단 리포트 + 디버그 로그)", fontSize = 15.sp) }
+            }
+
             if (status.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(text = status, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)

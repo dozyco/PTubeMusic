@@ -125,6 +125,12 @@ android {
         val lastFmKey = localProperties.getProperty("LASTFM_API_KEY") ?: System.getenv("LASTFM_API_KEY") ?: ""
         val lastFmSecret = localProperties.getProperty("LASTFM_SECRET") ?: System.getenv("LASTFM_SECRET") ?: ""
 
+        // 진단 리포트 업로드: ntfy 토픽 주소 + 서버 공개키(X.509 DER base64). 리포트는 이 키로 암호화되어
+        // 개인키를 가진 서버만 읽을 수 있다. local.properties 에만 두며, 비어 있으면 업로드 버튼이 숨겨진다.
+        val reportUrl = localProperties.getProperty("PTUBE_REPORT_URL") ?: ""
+        val reportKey = localProperties.getProperty("PTUBE_REPORT_KEY") ?: ""
+        buildConfigField("String", "PTUBE_REPORT_URL", "\"$reportUrl\"")
+        buildConfigField("String", "PTUBE_REPORT_KEY", "\"$reportKey\"")
         buildConfigField("String", "LASTFM_API_KEY", "\"$lastFmKey\"")
         buildConfigField("String", "LASTFM_SECRET", "\"$lastFmSecret\"")
         buildConfigField("String", "ARCHITECTURE", if (arm64Only) "\"arm64-v8a\"" else "\"universal\"")

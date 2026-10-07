@@ -29,11 +29,25 @@ import com.metrolist.music.BuildConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.KeyFactory
+import java.security.SecureRandom
+import java.security.spec.MGF1ParameterSpec
+import java.security.spec.X509EncodedKeySpec
 import java.text.SimpleDateFormat
+import java.util.Base64
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.GZIPOutputStream
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.OAEPParameterSpec
+import javax.crypto.spec.PSource
 import kotlin.math.PI
 import kotlin.math.log10
 import kotlin.math.sin
@@ -1066,6 +1080,75 @@ object AudioDiag {
         val snapshot: String,
         val focus: Map<Int, Int>,
     )
+
+    val canUpload: Boolean
+        get() = BuildConfig.PTUBE_REPORT_URL.isNotBlank() && BuildConfig.PTUBE_REPORT_KEY.isNotBlank()
+
+    /**
+     * 리포트(+디버그 로그)를 암호화해 ntfy 토픽에 첨부파일로 올리고 결과 설명을 돌려준다. 네트워크를 쓰므로 IO
+     * 스레드에서 부른다. 토픽을 구독하는 개인 서버가 받아서 복호화·저장하며, ntfy 에는 암호문만 남는다.
+     */
+    fun uploadReport(): String {
+        if (!canUpload) return "업로드 주소가 설정되지 않은 빌드입니다"
+        val label = "${BuildConfig.VERSION_NAME}-${Build.MODEL}".replace(Regex("[^A-Za-z0-9._-]"), "_")
+        return runCatching {
+            val sealed = sealReport(buildReport() + "\n\n[디버그 로그]\n" + LogBuffer.getAllAsText())
+            val request =
+                okhttp3.Request
+                    .Builder()
+                    .url(BuildConfig.PTUBE_REPORT_URL)
+                    .header("Filename", "$label.ptr")
+                    .put(sealed.toRequestBody("application/octet-stream".toMediaType()))
+                    .build()
+            uploadClient.newCall(request).execute().use { response ->
+                when (response.code) {
+                    200 -> "서버로 보냈습니다 (${sealed.size / 1024 + 1}KB)"
+                    429 -> "요청이 많아 거절됐습니다 — 잠시 후 다시 올려 주세요"
+                    413 -> "리포트가 너무 큽니다 — '비우기' 후 다시 기록해 주세요"
+                    else -> "업로드 실패: HTTP ${response.code}"
+                }
+            }
+        }.getOrElse { "업로드 실패: ${it.javaClass.simpleName} ${it.message.orEmpty()}" }.also { result ->
+            post { record("리포트 업로드: $result") }
+        }
+    }
+
+    /**
+     * gzip 한 본문을 일회용 AES-256-GCM 키로 암호화하고, 그 키를 서버 공개키(RSA-OAEP/SHA-256)로 감싼다.
+     * 형식: "PTR1" | 감싼 키 길이(u16 BE) | 감싼 키 | IV(12) | 암호문+태그. 서버 receiver 가 같은 형식으로 푼다.
+     */
+    private fun sealReport(text: String): ByteArray {
+        val compressed = ByteArrayOutputStream().also { out -> GZIPOutputStream(out).use { it.write(text.toByteArray()) } }.toByteArray()
+        val contentKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
+        val ciphertext =
+            Cipher.getInstance("AES/GCM/NoPadding").run {
+                init(Cipher.ENCRYPT_MODE, contentKey, GCMParameterSpec(128, iv))
+                doFinal(compressed)
+            }
+        val serverKey =
+            KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(Base64.getDecoder().decode(BuildConfig.PTUBE_REPORT_KEY)))
+        val wrappedKey =
+            Cipher.getInstance("RSA/ECB/OAEPPadding").run {
+                init(Cipher.ENCRYPT_MODE, serverKey, OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT))
+                doFinal(contentKey.encoded)
+            }
+        return ByteArrayOutputStream().apply {
+            write("PTR1".toByteArray())
+            write(wrappedKey.size shr 8)
+            write(wrappedKey.size and 0xFF)
+            write(wrappedKey)
+            write(iv)
+            write(ciphertext)
+        }.toByteArray()
+    }
+
+    private val uploadClient by lazy {
+        okhttp3.OkHttpClient
+            .Builder()
+            .callTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+    }
 
     /** 다운로드 폴더(Download/PTube)에 리포트를 저장하고 경로 설명을 돌려준다. */
     fun exportToDownloads(context: Context): String {
