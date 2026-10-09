@@ -7,13 +7,12 @@ package com.metrolist.music.automotive
 
 import android.content.ContentValues
 import android.content.Context
+import android.content.SharedPreferences
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
-import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioPlaybackConfiguration
-import android.media.AudioTrack
 import android.media.audiofx.AudioEffect
 import android.os.Build
 import android.os.Environment
@@ -41,16 +40,13 @@ import java.text.SimpleDateFormat
 import java.util.Base64
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.GZIPOutputStream
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.OAEPParameterSpec
 import javax.crypto.spec.PSource
-import kotlin.math.PI
 import kotlin.math.log10
-import kotlin.math.sin
 
 /**
  * 차량 경고음·안내음이 나올 때 음악이 작아지는 원인을 가리기 위한 오디오 진단 기록기.
@@ -63,10 +59,11 @@ import kotlin.math.sin
  *  - C: 포커스 CAN_DUCK(-3) 수신 → 기존 보상 기능이 동작하는 경로.
  *  - D: 포커스 일시 손실(-2)/손실(-1) → 덕킹이 아니라 일시정지 경로.
  *  - E: 앱 출력 게인 자체가 줄어듦 → 앱 쪽 원인.
- *  - T: 앱이 직접 낸 자가 테스트 톤.
+ *  - T: 앱이 직접 낸 맞추기 신호(NavProbe).
  *
  * 앱 PCM 레벨은 곡 내용에 따라 수 dB씩 흔들리므로 판정은 절대 레벨이 아니라 앱이 적용한
- * 게인(프로세서/enhancer 게인 + 메인 플레이어 volume)으로 한다. 곡 전환이나 볼륨 조작으로
+ * 게인(프로세서/enhancer 게인 + 메인 플레이어의 기본 volume + 티맵 보정의 쉬는 레벨)으로 한다.
+ * 티맵 보정이 내비 소리 동안 올리는 몫(boost)은 게인에 넣지 않고 구간 이벤트로만 남긴다. 곡 전환이나 볼륨 조작으로
  * 게인이 바뀐 구간은 E 판정을 보류한다. 차량이 실제로 몇 dB 줄였는지는 앱 안에서 측정할 수
  * 없다(HAL/앰프 이후 출력을 볼 공개 API가 없음) — 외부 소음계 앱으로 잰다.
  *
@@ -77,6 +74,9 @@ object AudioDiag {
     private const val PREFS = "audio_diag"
     private const val KEY_ENABLED = "enabled"
     private const val KEY_SURROUND = "surround_tag"
+    private const val KEY_CALIB_ANSWERS = "calib_answers"
+    private const val KEY_CALIB_FINGERPRINT = "calib_fingerprint"
+    private const val MAX_CALIB_ANSWERS = 20
 
     private const val MAX_EVENTS = 3000
     private const val MAX_EPISODES = 200
@@ -90,10 +90,10 @@ object AudioDiag {
     private const val CHECK_INTERVAL_MS = 250L
     private const val FILE_LIMIT_BYTES = 1_000_000L
     private const val GAIN_DROP_THRESHOLD_DB = 1.0f
-    private const val TONE_MS = 1600
-    private const val TONE_RATE = 48_000
+    private const val NAV_USAGE = "USAGE_ASSISTANCE_NAVIGATION_GUIDANCE"
 
     val SURROUND_TAGS = listOf("미지정", "끔", "낮음", "표준", "높음")
+    const val SURROUND_OFF = "끔"
 
     private val MEDIA_USAGE_NAMES = setOf("USAGE_MEDIA", "USAGE_GAME", "USAGE_UNKNOWN")
 
@@ -103,13 +103,19 @@ object AudioDiag {
     private val enabledState = MutableStateFlow(false)
     val enabledFlow: StateFlow<Boolean> = enabledState.asStateFlow()
 
-    @Volatile
-    var surroundTag: String = SURROUND_TAGS.first()
-        private set
+    // 사용자가 표시한 차량 서라운드 설정. 진단 기록이 꺼져 있어도 init 에서 읽어 둔다(티맵 보정이 '끔'이면 올리지 않음).
+    private val surroundState = MutableStateFlow(SURROUND_TAGS.first())
+    val surroundTagFlow: StateFlow<String> = surroundState.asStateFlow()
+    val surroundTag: String
+        get() = surroundState.value
 
-    // 안내음 대응 모드(MusicService 가 알려 줌). 에피소드마다 기록해 모드별 효과를 비교한다.
+    // 티맵 보정 설정(MusicService 가 알려 줌). 에피소드마다 기록해 설정별 효과를 비교한다.
+    // navCompTag 는 공백 없는 짧은 이름(에피소드 머리줄·집계용), navCompLabel 은 전체 설명.
     @Volatile
-    private var navPromptModeLabel: String = "끔"
+    private var navCompTag: String = "끔"
+
+    @Volatile
+    private var navCompLabel: String = "끔"
 
     private lateinit var appContext: Context
     private var handler: Handler? = null
@@ -118,7 +124,6 @@ object AudioDiag {
     private var modeListener: AudioManager.OnModeChangedListener? = null
     private var car: AudioDiagCar? = null
     private var callbacksRegistered = false
-    private val selfTestInFlight = AtomicBoolean(false)
 
     private val lock = Any()
     private val events = ArrayDeque<String>()
@@ -138,8 +143,7 @@ object AudioDiag {
     private val otherPlayers = HashMap<String, OtherPlayer>()
     private var mediaPlayerCount = 0
     private var transientFocusLoss = false
-    private var selfTestRunning = false
-    private var selfTestUsage: String? = null
+    private var probeSignalOn = false
     private var compensationOn = false
     private var lastGainLogged: String? = null
     private var lastNonDuckGainMb: Int? = null
@@ -192,6 +196,10 @@ object AudioDiag {
     @Volatile
     private var enhancerGainMb = 0
 
+    // 티맵 보정의 쉬는 레벨(-H 또는 0 dB). 올림(boost)은 빼고 이것만 프레임 게인에 더해, 켜기·깊이 변경으로 앱이 줄인 것을 E 로 판정한다.
+    @Volatile
+    private var navRestDb = 0f
+
     @Volatile
     private var crossfading = false
 
@@ -225,7 +233,7 @@ object AudioDiag {
         val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         enabled = prefs.getBoolean(KEY_ENABLED, true)
         enabledState.value = enabled
-        surroundTag = prefs.getString(KEY_SURROUND, null)?.takeIf { it in SURROUND_TAGS } ?: SURROUND_TAGS.first()
+        surroundState.value = prefs.getString(KEY_SURROUND, null)?.takeIf { it in SURROUND_TAGS } ?: SURROUND_TAGS.first()
         audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val thread = HandlerThread("PTubeAudioDiag").apply { start() }
         handler = Handler(thread.looper)
@@ -266,7 +274,7 @@ object AudioDiag {
 
     fun setSurroundTag(tag: String) {
         if (!::appContext.isInitialized || tag !in SURROUND_TAGS) return
-        surroundTag = tag
+        surroundState.value = tag
         appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_SURROUND, tag).apply()
         post {
             record("서라운드 설정 표시: $tag")
@@ -360,29 +368,27 @@ object AudioDiag {
         }
     }
 
-    fun onCompensation(active: Boolean, boostMb: Int) {
+    /**
+     * 티맵 보정이 쉬는 레벨에서 처음 올라갈 때(active=true)와 다시 쉬는 레벨로 돌아왔을 때(false).
+     * 램프 단계는 남기지 않는다(구간 요약은 NavGainController 가 event 로 남김).
+     */
+    fun onNavComp(active: Boolean, depthDb: Int) {
         post {
             compensationOn = active
             if (!enabled) return@post
-            record(if (active) "덕킹 보상 켬 (+${boostMb / 100} dB)" else "덕킹 보상 끔")
+            record(if (active) "티맵 보정 켬 (+$depthDb dB 여유분 사용)" else "티맵 보정 쉬는 레벨 복귀")
             if (active) episode?.compensationApplied = true
         }
     }
 
-    fun onCompensationDeferred() = event("덕킹 보상 보류 (크로스페이드 중 — 끝나면 적용)")
-
-    /**
-     * 실제 오디오 경로에 적용된 총 게인. compensationMb 를 뺀 나머지(정규화+기본 부스트)가 바뀌면
-     * 곡 전환 등 덕킹과 무관한 변화로 보고 E 판정을 보류한다.
-     */
-    fun onGainApplied(totalMb: Int, compensationMb: Int, viaEnhancer: Boolean) {
+    /** 실제 오디오 경로에 적용된 총 게인(정규화+기본 부스트). 바뀌면 곡 전환 등 덕킹과 무관한 변화로 보고 E 판정을 보류한다. */
+    fun onGainApplied(totalMb: Int, viaEnhancer: Boolean) {
         enhancerGainMb = if (viaEnhancer) totalMb else 0
         val now = SystemClock.elapsedRealtime()
         val path = if (viaEnhancer) "LoudnessEnhancer(오프로드 설정)" else "프로세서"
-        val compensation = if (compensationMb != 0) ", 덕킹 보상 ${formatDb(compensationMb / 100f)} dB 포함" else ""
-        val line = "앱 게인 적용: ${formatDb(totalMb / 100f)} dB ($path$compensation)"
+        val line = "앱 게인 적용: ${formatDb(totalMb / 100f)} dB ($path)"
         post {
-            val nonDuck = totalMb - compensationMb
+            val nonDuck = totalMb
             if (lastNonDuckGainMb != null && lastNonDuckGainMb != nonDuck) markNonDuckGainChange(now)
             lastNonDuckGainMb = nonDuck
             if (enabled && line != lastGainLogged) {
@@ -407,11 +413,60 @@ object AudioDiag {
         playing = value
     }
 
-    fun setNavPromptMode(label: String) {
-        if (label == navPromptModeLabel) return
-        navPromptModeLabel = label
-        event("안내음 대응 모드: $label")
+    /** 메인 플레이어가 지금 소리를 내는 중인지(진단 기록이 꺼져 있어도 추적한다). */
+    val isMusicPlaying: Boolean
+        get() = playing
+
+    /** label 은 전체 설명(이벤트·리포트), tag 는 공백 없는 짧은 이름(에피소드 머리줄·집계). */
+    fun setNavCompConfig(label: String, tag: String) {
+        navCompTag = tag
+        if (label == navCompLabel) return
+        navCompLabel = label
+        event("티맵 보정 설정: $label")
     }
+
+    /** 티맵 보정의 쉬는 레벨(dB). MusicService 가 설정을 반영할 때마다 알린다. */
+    fun setNavCompRest(db: Float) {
+        if (db == navRestDb) return
+        val old = navRestDb
+        navRestDb = db
+        event("티맵 보정 쉬는 레벨: ${formatDb(old)} → ${formatDb(db)} dB")
+    }
+
+    /** 맞추기 신호(NavProbe)가 나기 시작하거나(on) 멈췄을 때. 그동안의 내비 usage 소리는 우리 신호로 본다. */
+    fun onProbeSignal(label: String, on: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        post {
+            probeSignalOn = on
+            if (!enabled) return@post
+            if (on) {
+                record("맞추기 신호 시작: $label")
+                if (callbacksRegistered) openEpisode(now, "맞추기 신호($label)").selfTest = true
+            } else {
+                record("맞추기 신호 끝: $label")
+            }
+        }
+    }
+
+    /** 맞추기 질문에 답함. 최근 답 20개와 그때의 차량 소프트웨어 지문을 리포트 머리에 남긴다. */
+    fun onCalibrationAnswer(question: String, answer: String, cfgLabel: String) {
+        if (!::appContext.isInitialized) return
+        val line = "${SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date())} $question → $answer ($cfgLabel)"
+        val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        synchronized(lock) {
+            val answers =
+                (calibrationAnswers(prefs) + line).takeLast(MAX_CALIB_ANSWERS)
+            prefs
+                .edit()
+                .putString(KEY_CALIB_ANSWERS, answers.joinToString("\n"))
+                .putString(KEY_CALIB_FINGERPRINT, Build.FINGERPRINT)
+                .apply()
+        }
+        event("맞추기 답: $question → $answer ($cfgLabel)")
+    }
+
+    private fun calibrationAnswers(prefs: SharedPreferences): List<String> =
+        prefs.getString(KEY_CALIB_ANSWERS, null)?.split('\n')?.filter { it.isNotBlank() }.orEmpty()
 
     /** 덕킹 회피 모드에서 -2 를 받고도 멈추지 않고 포커스만 양보함. */
     fun onYield() {
@@ -451,7 +506,7 @@ object AudioDiag {
     fun onLevelFrame(preDb: Float, postDb: Float, gainMb: Int) {
         if (crossfading) return
         val now = SystemClock.elapsedRealtime()
-        val gainDb = (gainMb + enhancerGainMb) / 100f + volumeDb(playerVolume)
+        val gainDb = (gainMb + enhancerGainMb) / 100f + volumeDb(playerVolume) + navRestDb
         post { pushFrame(now, gainDb, postDb) }
     }
 
@@ -531,6 +586,9 @@ object AudioDiag {
         val now = SystemClock.elapsedRealtime()
         val seen = HashMap<String, OtherPlayer>()
         var media = 0
+        // 맞추기 신호 트랙은 한 번에 하나뿐 — 이미 우리 신호로 잡힌 트랙이 목록에 남아 있으면 새 내비 소리는 티맵이다
+        var selfClaimed =
+            configs.any { c -> piidRegex.find(c.toString())?.groupValues?.get(1)?.let { otherPlayers[it]?.self } == true }
         configs.forEachIndexed { index, config ->
             val attrs = config.audioAttributes
             val attrText = attrs.toString()
@@ -542,14 +600,18 @@ object AudioDiag {
             }
             val key = piidRegex.find(config.toString())?.groupValues?.get(1) ?: "$usage#$index"
             val content = contentRegex.find(attrText)?.groupValues?.get(1) ?: "?"
-            seen[key] = otherPlayers[key] ?: OtherPlayer(usage, content, now, deviceOf(config), self = usage == selfTestUsage)
+            seen[key] = otherPlayers[key] ?: run {
+                val ours = probeSignalOn && usage == NAV_USAGE && !selfClaimed && hasProbeCapturePolicy(attrs)
+                if (ours) selfClaimed = true
+                OtherPlayer(usage, content, now, deviceOf(config), self = ours)
+            }
         }
 
         for ((key, player) in seen) {
             if (key in otherPlayers) continue
             if (player.self) {
-                record("자가 테스트 톤 재생: ${player.usage}${player.device}")
-                episode?.triggers?.add("자가 테스트 톤")
+                record("맞추기 신호 재생: ${player.usage}${player.device}")
+                episode?.triggers?.add("맞추기 신호")
                 continue
             }
             record("다른 소리 시작: ${player.usage} (${player.content})${player.device}")
@@ -558,7 +620,7 @@ object AudioDiag {
         }
         for ((key, player) in otherPlayers) {
             if (key in seen) continue
-            record("${if (player.self) "자가 테스트 톤" else "다른 소리"} 끝: ${player.usage} (${now - player.since}ms)")
+            record("${if (player.self) "맞추기 신호" else "다른 소리"} 끝: ${player.usage} (${now - player.since}ms)")
             signals.lastOrNull { it.key == key && it.endTime == null }?.endTime = now
         }
         otherPlayers.clear()
@@ -569,6 +631,11 @@ object AudioDiag {
             mediaPlayerCount = media
         }
     }
+
+    // NavProbe 는 ALLOW_CAPTURE_BY_NONE 으로 튼다(익명 사본에도 BY_ALL/BY_NONE 으로 남음). BY_ALL 이면 확실히 남의 소리다.
+    private fun hasProbeCapturePolicy(attrs: AudioAttributes): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+            attrs.allowedCapturePolicy == AudioAttributes.ALLOW_CAPTURE_BY_NONE
 
     private fun deviceOf(config: AudioPlaybackConfiguration): String {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return ""
@@ -617,7 +684,7 @@ object AudioDiag {
         val ep = episode
         if (ep != null) {
             val now = SystemClock.elapsedRealtime()
-            val active = otherPlayers.isNotEmpty() || transientFocusLoss || selfTestRunning
+            val active = otherPlayers.isNotEmpty() || transientFocusLoss || probeSignalOn
             if (active) ep.lastActive = now
             if (now - ep.lastActive >= HANG_MS || now - ep.start >= MAX_EPISODE_MS) {
                 closeEpisode(now)
@@ -794,11 +861,11 @@ object AudioDiag {
             selfTest -> {
                 val note =
                     if (compensated) {
-                        " (볼륨 보상이 적용된 상태 — 차량 덕킹 자체를 보려면 대응 모드를 '차량 기본'으로 두고 비교)"
+                        " (티맵 보정이 동작한 상태 — 차량이 줄이는 것 자체를 보려면 '비교: 보정 잠시 끄기'를 켜고 비교)"
                     } else {
                         ""
                     }
-                Verdict('T', "자가 테스트 톤 — 이 동안 음악이 작아졌다면 Android 덕킹 경로가 차량에서 동작함. 서라운드 설정별로 비교하세요$note")
+                Verdict('T', "맞추기 신호 — 이 동안 음악이 작아졌다면 차가 내비 신호로 음악을 줄이는 것. 서라운드 설정별로 비교하세요$note")
             }
 
             appDrop && !nonDuckGainChange ->
@@ -821,7 +888,7 @@ object AudioDiag {
         }
 
     private fun contextLine(): String =
-        "서라운드=$surroundTag 대응=$navPromptModeLabel 기어=${car?.gear ?: "?"} 상태=${car?.driving ?: "?"} 오프로드=${offloadActual ?: "?"}"
+        "서라운드=$surroundTag 대응=$navCompTag 기어=${car?.gear ?: "?"} 상태=${car?.driving ?: "?"} 오프로드=${offloadActual ?: "?"}"
 
     private fun storeEpisode(text: String) {
         synchronized(lock) {
@@ -880,96 +947,6 @@ object AudioDiag {
         val limit = SystemClock.elapsedRealtime() - SIGNAL_KEEP_MS
         while (signals.isNotEmpty() && (signals.first().endTime ?: Long.MAX_VALUE) < limit) signals.removeFirst()
         while (signals.size > 500) signals.removeFirst()
-    }
-
-    // ── 자가 덕킹 테스트 ──────────────────────────────────────────────────
-
-    /**
-     * 앱이 직접 내비 안내(또는 알림음) usage 로 짧은 톤을 내서 Android 덕킹 경로를 재현한다.
-     * 화면에 보이는 Activity 에서 호출해야 한다(Android 15+ 포커스 요청 제한).
-     */
-    fun runSelfDuckTest(navigation: Boolean, onDone: (String) -> Unit) {
-        val am = audioManager ?: return onDone("진단이 초기화되지 않았습니다")
-        if (!enabled) return onDone("진단 기록을 먼저 켜 주세요")
-        if (!selfTestInFlight.compareAndSet(false, true)) return onDone("이미 테스트 중입니다")
-        val usage = if (navigation) AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE else AudioAttributes.USAGE_ASSISTANCE_SONIFICATION
-        val usageName = if (navigation) "USAGE_ASSISTANCE_NAVIGATION_GUIDANCE" else "USAGE_ASSISTANCE_SONIFICATION"
-        val content = if (navigation) AudioAttributes.CONTENT_TYPE_SPEECH else AudioAttributes.CONTENT_TYPE_SONIFICATION
-        val label = if (navigation) "내비 안내" else "알림음"
-        Thread({
-            val attrs = AudioAttributes.Builder().setUsage(usage).setContentType(content).build()
-            val focusRequest =
-                AudioFocusRequest
-                    .Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-                    .setAudioAttributes(attrs)
-                    .setOnAudioFocusChangeListener { }
-                    .build()
-            val start = SystemClock.elapsedRealtime()
-            post {
-                selfTestRunning = true
-                selfTestUsage = usageName
-                record("자가 테스트 시작: $label")
-                if (callbacksRegistered) openEpisode(start, "자가 테스트($label)").selfTest = true
-            }
-            val result = am.requestAudioFocus(focusRequest)
-            val granted = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-            post { record("자가 테스트 포커스 요청: ${if (granted) "승인" else "코드 $result"}") }
-            var track: AudioTrack? = null
-            var completed = false
-            val outcome =
-                if (!granted) {
-                    "자가 테스트 중단 — 포커스가 승인되지 않았습니다(코드 $result)"
-                } else {
-                    runCatching {
-                        SystemClock.sleep(300)
-                        track = buildTone(attrs).also { it.play() }
-                        SystemClock.sleep(TONE_MS + 300L)
-                        completed = true
-                        "자가 테스트($label) 완료 — 음악이 작아졌는지, 서라운드 설정별로 다른지 확인하세요"
-                    }.getOrElse { "자가 테스트 실패: ${it.message}" }
-                }
-            runCatching { track?.stop() }
-            runCatching { track?.release() }
-            SystemClock.sleep(200)
-            am.abandonAudioFocusRequest(focusRequest)
-            post {
-                selfTestRunning = false
-                selfTestUsage = null
-                // 톤을 못 낸 테스트는 비교 자료가 아니므로 저장하지 않는다(그사이 실제 신호가 섞였으면 남긴다)
-                val ep = episode
-                if (!completed && ep != null && ep.selfTest && ep.usages.isEmpty() && ep.focusCodes.isEmpty()) episode = null
-                record(outcome)
-            }
-            selfTestInFlight.set(false)
-            onDone(outcome)
-        }, "PTubeSelfDuckTest").start()
-    }
-
-    private fun buildTone(attrs: AudioAttributes): AudioTrack {
-        val samples = TONE_RATE * TONE_MS / 1000
-        val fade = TONE_RATE / 50
-        val pcm = ShortArray(samples)
-        for (i in 0 until samples) {
-            val envelope = minOf(1.0, i / fade.toDouble(), (samples - i) / fade.toDouble())
-            val freq = if (i < samples / 2) 880.0 else 660.0
-            pcm[i] = (sin(2.0 * PI * freq * i / TONE_RATE) * envelope * 0.2 * Short.MAX_VALUE).toInt().toShort()
-        }
-        val track =
-            AudioTrack
-                .Builder()
-                .setAudioAttributes(attrs)
-                .setAudioFormat(
-                    AudioFormat
-                        .Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(TONE_RATE)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                        .build(),
-                ).setTransferMode(AudioTrack.MODE_STATIC)
-                .setBufferSizeInBytes(samples * 2)
-                .build()
-        track.write(pcm, 0, samples)
-        return track
     }
 
     // ── 환경 스냅샷 ──────────────────────────────────────────────────────
@@ -1063,14 +1040,38 @@ object AudioDiag {
             append("PTubeMusic 오디오 진단 리포트 — ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())}\n\n")
             append("[판정 기준]\n")
             append("A=Android 신호 없음(차량 내부 감쇠) B=Android 안내음/경고음 감지(보상 후보) C=CAN_DUCK 수신 ")
-            append("D=포커스 손실(일시정지) E=앱 게인 감소(앱 원인) T=자가 테스트 R=덕킹 회피 동작\n\n")
+            append("D=포커스 손실(일시정지) E=앱 게인 감소(앱 원인) T=맞추기 신호 R=덕킹 회피 동작\n\n")
+            append(navCompSection())
             append("[환경]\n$snap\n\n")
+            if (::appContext.isInitialized) append(SurroundProbe.reportSection(appContext))
             append("[${summaryText()}]\n")
             append("포커스 콜백(이번 앱 실행): ${if (focus.isEmpty()) "없음" else focus.entries.joinToString { "${focusName(it.key)}=${it.value}" }}\n\n")
             append("[에피소드 — 최신순, 이전 실행 포함]\n")
             if (eps.isEmpty()) append("(없음)\n") else eps.forEach { append(it).append("\n\n") }
             append("\n[이벤트 기록]\n")
             evs.forEach { append(it).append('\n') }
+        }
+    }
+
+    private fun navCompSection(): String {
+        val prefs = if (::appContext.isInitialized) appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE) else null
+        val answers = prefs?.let { synchronized(lock) { calibrationAnswers(it) } }.orEmpty()
+        val calibFingerprint = prefs?.getString(KEY_CALIB_FINGERPRINT, null)
+        val fingerprintMatch =
+            when (calibFingerprint) {
+                null -> "맞춘 적 없음"
+                Build.FINGERPRINT -> "예"
+                else -> "아니오 (맞춘 때 $calibFingerprint)"
+            }
+        val gate = if (surroundTag == SURROUND_OFF) "올리지 않음(서라운드 끔 — 평소 크기는 그대로)" else "올림 허용"
+        return buildString {
+            append("[티맵 보정]\n")
+            append("설정: $navCompLabel\n")
+            append("서라운드 표시: $surroundTag → $gate\n")
+            append("맞춘 기준 지문 일치: $fingerprintMatch\n")
+            append("최근 맞추기 답(최대 ${MAX_CALIB_ANSWERS}개, 오래된 순):\n")
+            if (answers.isEmpty()) append("  (없음)\n") else answers.forEach { append("  ").append(it).append('\n') }
+            append('\n')
         }
     }
 

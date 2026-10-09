@@ -7,6 +7,7 @@ package com.metrolist.music.automotive
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.os.SystemClock
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -30,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,32 +44,21 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.material3.Slider
-import androidx.datastore.preferences.core.edit
-import com.metrolist.music.constants.DEFAULT_DUCK_BOOST_DB
-import com.metrolist.music.constants.DEFAULT_NAV_PROMPT_MODE
-import com.metrolist.music.constants.DuckBoostDbKey
-import com.metrolist.music.constants.NAV_PROMPT_MODE_AVOID
-import com.metrolist.music.constants.NAV_PROMPT_MODE_BOOST
-import com.metrolist.music.constants.NAV_PROMPT_MODE_OFF
-import com.metrolist.music.constants.NavPromptModeKey
-import com.metrolist.music.utils.dataStore
-import com.metrolist.music.utils.get
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * 설정 화면의 "오디오 진단" 카드. 정차 중에 원인 기록을 확인하고, 자가 덕킹 테스트를 돌리고,
+ * 설정 화면의 "오디오 진단" 카드. 정차 중에 원인 기록을 확인하고, 서라운드 인식 실험을 하고,
  * 리포트를 내보낸다. 주행 중 표시는 미디어센터의 "소리 줄어듦 표시" 버튼으로 한다.
+ * 맞추기 신호(티맵 보정)는 NavCompCard 에 있다.
  */
 @Composable
 internal fun AudioDiagCard() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val enabled by AudioDiag.enabledFlow.collectAsState()
-    var surround by remember { mutableStateOf(AudioDiag.surroundTag) }
     var status by remember { mutableStateOf("") }
     val episodes = remember { mutableStateListOf<String>() }
     val events = remember { mutableStateListOf<String>() }
@@ -90,7 +81,6 @@ internal fun AudioDiagCard() {
 
     LaunchedEffect(Unit) {
         AudioDiag.init(context)
-        surround = AudioDiag.surroundTag
         delay(400)
         refresh()
     }
@@ -134,67 +124,18 @@ internal fun AudioDiagCard() {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(modifier = Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                AudioDiag.SURROUND_TAGS.forEach { tag ->
-                    val onClick = {
-                        surround = tag
-                        AudioDiag.setSurroundTag(tag)
-                        refreshSoon()
-                    }
-                    if (tag == surround) {
-                        Button(onClick = onClick, modifier = Modifier.weight(1f).height(48.dp)) { Text(tag, fontSize = 14.sp) }
-                    } else {
-                        OutlinedButton(onClick = onClick, modifier = Modifier.weight(1f).height(48.dp)) { Text(tag, fontSize = 14.sp) }
-                    }
-                }
-            }
+            SurroundTagSelector(onChanged = ::refreshSoon)
 
             Spacer(modifier = Modifier.height(12.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Button(
-                    onClick = {
-                        AudioDiag.mark("설정 화면")
-                        status = "표시했습니다 — 직전 구간을 분석합니다"
-                        refreshSoon()
-                    },
-                    enabled = enabled,
-                    modifier = Modifier.weight(1f).height(56.dp),
-                ) { Text("방금 소리 줄었음", fontSize = 15.sp) }
-                Button(
-                    onClick = {
-                        status = "자가 테스트 중 (내비 안내 방식 톤 약 2초)…"
-                        AudioDiag.runSelfDuckTest(navigation = true) { message ->
-                            scope.launch {
-                                status = message
-                                delay(2_000)
-                                refresh()
-                            }
-                        }
-                    },
-                    enabled = enabled,
-                    modifier = Modifier.weight(1f).height(56.dp),
-                ) { Text("자가 테스트: 내비", fontSize = 15.sp) }
-                Button(
-                    onClick = {
-                        status = "자가 테스트 중 (알림음 방식 톤 약 2초)…"
-                        AudioDiag.runSelfDuckTest(navigation = false) { message ->
-                            scope.launch {
-                                status = message
-                                delay(2_000)
-                                refresh()
-                            }
-                        }
-                    },
-                    enabled = enabled,
-                    modifier = Modifier.weight(1f).height(56.dp),
-                ) { Text("자가 테스트: 알림음", fontSize = 15.sp) }
-            }
+            Button(
+                onClick = {
+                    AudioDiag.mark("설정 화면")
+                    status = "표시했습니다 — 직전 구간을 분석합니다"
+                    refreshSoon()
+                },
+                enabled = enabled,
+                modifier = Modifier.fillMaxWidth().height(56.dp),
+            ) { Text("방금 소리 줄었음", fontSize = 15.sp) }
 
             Spacer(modifier = Modifier.height(8.dp))
             Row(
@@ -263,7 +204,7 @@ internal fun AudioDiagCard() {
             Spacer(modifier = Modifier.height(12.dp))
             Text(
                 text = "판정 — A: 차량 내부에서 줄임(앱 감지 불가) · B: Android 안내음 감지(앱 보상 후보) · " +
-                    "C: 차가 덕킹 신호 보냄 · D: 일시정지 · E: 앱 쪽 원인 · T: 자가 테스트 · R: 덕킹 회피 동작",
+                    "C: 차가 덕킹 신호 보냄 · D: 일시정지 · E: 앱 쪽 원인 · T: 맞추기 신호 · R: 덕킹 회피 동작",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -291,86 +232,87 @@ internal fun AudioDiagCard() {
             )
             Spacer(modifier = Modifier.height(8.dp))
             LogBox(lines = events, emptyText = "이벤트 없음", height = 240)
+
+            Spacer(modifier = Modifier.height(20.dp))
+            SurroundProbeSection(onFinished = ::refreshSoon)
         }
     }
 }
 
 /**
- * 다른 앱 안내음(티맵 과속·단속 경고, 내비 음성)이 나와 차량이 음악을 줄일 때의 대응 방식.
- * 모드는 NavPromptModeKey, 보상량은 DuckBoostDbKey 에 저장되고 MusicService 가 바로 반영한다.
+ * 서라운드 인식 실험(실험용, 읽기만 함). 차량 설정에서 서라운드를 바꾸러 이 화면을 떠나도 계속 돌고,
+ * 5분이 지나면 저절로 끝난다.
  */
 @Composable
-internal fun NavPromptModeCard(onSelectDuckBoost: (Int) -> Unit) {
+private fun SurroundProbeSection(onFinished: () -> Unit) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var mode by remember { mutableStateOf(context.dataStore.get(NavPromptModeKey, DEFAULT_NAV_PROMPT_MODE)) }
-    var boost by remember { mutableStateOf(context.dataStore.get(DuckBoostDbKey, DEFAULT_DUCK_BOOST_DB).toFloat()) }
-    val options =
-        listOf(
-            NAV_PROMPT_MODE_OFF to "차량 기본",
-            NAV_PROMPT_MODE_BOOST to "볼륨 보상",
-            NAV_PROMPT_MODE_AVOID to "덕킹 회피(실험)",
-        )
+    val probe by SurroundProbe.state.collectAsState()
+    val result by SurroundProbe.result.collectAsState()
+    var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
 
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-        shape = RoundedCornerShape(16.dp),
-    ) {
-        Column(modifier = Modifier.padding(24.dp)) {
-            Text(
-                text = "안내음(티맵 경고 등) 나올 때 음악",
-                fontSize = 20.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                options.forEach { (value, label) ->
-                    val onClick = {
-                        mode = value
-                        scope.launch { context.dataStore.edit { it[NavPromptModeKey] = value } }
-                        Unit
-                    }
-                    if (value == mode) {
-                        Button(onClick = onClick, modifier = Modifier.weight(1f).height(52.dp)) { Text(label, fontSize = 14.sp) }
-                    } else {
-                        OutlinedButton(onClick = onClick, modifier = Modifier.weight(1f).height(52.dp)) { Text(label, fontSize = 14.sp) }
-                    }
-                }
-            }
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text =
-                    when (mode) {
-                        NAV_PROMPT_MODE_BOOST ->
-                            "티맵 경고·내비 음성이 재생되는 동안 아래 값만큼 음악을 키워서 차량이 줄인 만큼 상쇄합니다. " +
-                                "약 0.5초 늦게 걸리고, 원래 음량이 크면 피크가 눌려 소리가 탁해질 수 있습니다."
-                        NAV_PROMPT_MODE_AVOID ->
-                            "안내음이 나오는 동안 음악 앱이 오디오 우선권을 잠시 양보해 차량이 음악을 아예 줄이지 않게 합니다. " +
-                                "음질 손실이 없지만, 차량 앰프가 이 신호와 무관하게 줄이면 효과가 없습니다(오디오 진단 'R' 기록으로 확인). " +
-                                "통화·음성비서가 감지되면 평소처럼 일시정지합니다."
-                        else -> "차량이 하는 대로 둡니다(안내음 동안 음악이 작아짐)."
-                    },
-                fontSize = 13.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (mode == NAV_PROMPT_MODE_BOOST) {
-                Spacer(modifier = Modifier.height(12.dp))
-                Text(
-                    text = "보상량: +${boost.toInt()} dB",
-                    fontSize = 14.sp,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Slider(
-                    value = boost,
-                    onValueChange = { boost = it },
-                    onValueChangeFinished = { onSelectDuckBoost(boost.toInt()) },
-                    valueRange = 0f..20f,
-                    steps = 19,
-                )
-            }
+    LaunchedEffect(Unit) { withContext(Dispatchers.IO) { SurroundProbe.loadResult(context) } }
+    LaunchedEffect(probe.running) {
+        while (probe.running) {
+            now = SystemClock.elapsedRealtime()
+            delay(1_000)
         }
+        onFinished()
+    }
+
+    Text(
+        text = "서라운드 인식 실험 (실험용 · 값을 읽기만 함)",
+        fontSize = 16.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.onSurface,
+    )
+    Spacer(modifier = Modifier.height(4.dp))
+    Text(
+        text = "차량 서라운드를 켜고 끌 때 앱이 볼 수 있는 값이 같이 바뀌는지 찾습니다. " +
+            "① [실험 시작] → ② 차량 설정에서 서라운드를 끄거나 켤 때마다 바로 이 화면으로 돌아와 아래 표시 버튼을 누르기 " +
+            "(3~4번 반복) → ③ [실험 끝]. 5분이 지나면 저절로 끝나고, 결과는 서버로 올리는 리포트에 들어갑니다.",
+        fontSize = 13.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Spacer(modifier = Modifier.height(8.dp))
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(
+            onClick = { SurroundProbe.start(context) },
+            enabled = !probe.running,
+            modifier = Modifier.weight(1f).height(52.dp),
+        ) { Text("실험 시작", fontSize = 15.sp) }
+        OutlinedButton(
+            onClick = { SurroundProbe.stop() },
+            enabled = probe.running,
+            modifier = Modifier.weight(1f).height(52.dp),
+        ) { Text("실험 끝", fontSize = 15.sp) }
+    }
+    Spacer(modifier = Modifier.height(8.dp))
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(
+            onClick = { SurroundProbe.mark(surroundOn = false) },
+            enabled = probe.running,
+            modifier = Modifier.weight(1f).height(56.dp),
+        ) { Text("방금 서라운드 끔", fontSize = 15.sp) }
+        Button(
+            onClick = { SurroundProbe.mark(surroundOn = true) },
+            enabled = probe.running,
+            modifier = Modifier.weight(1f).height(56.dp),
+        ) { Text("방금 서라운드 켬", fontSize = 15.sp) }
+    }
+    val line =
+        if (probe.running) {
+            val elapsed = ((now - probe.startedAtElapsed) / 1000).coerceAtLeast(0)
+            "실험 중 ${elapsed / 60}분 ${elapsed % 60}초 · 표시 ${probe.markers}개 · 바뀐 값 ${probe.liveChanges}건"
+        } else {
+            probe.status
+        }
+    if (line.isNotEmpty()) {
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(text = line, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
+    }
+    if (result.isNotEmpty()) {
+        Spacer(modifier = Modifier.height(8.dp))
+        LogBox(lines = result.lines(), emptyText = "", height = 220)
     }
 }
 

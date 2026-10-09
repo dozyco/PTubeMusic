@@ -31,9 +31,19 @@ class NavPromptWatcher(
 
         /** 통화·음성비서·알람 등 음악이 멈춰야 하는 소리/상태가 시작되거나 끝날 때. */
         fun onInterruptionChanged(active: Boolean, reason: String)
+
+        /** 내비 안내 usage(티맵은 음성·경고음 모두 이 usage) 소리가 하나라도 재생 중인지가 바뀔 때. */
+        fun onNavGuidanceChanged(active: Boolean) {}
+
+        /** Android 로 나오는 차량 경고음(SAFETY·VEHICLE_STATUS·EMERGENCY)이 재생 중인지가 바뀔 때. */
+        fun onCarSoundChanged(active: Boolean) {}
     }
 
     var promptActive = false
+        private set
+    var navGuidanceActive = false
+        private set
+    var carSoundActive = false
         private set
     var interruptionActive = false
         private set
@@ -93,6 +103,7 @@ class NavPromptWatcher(
         modeInterruption = null
         updatePrompt(emptySet())
         updateInterruption()
+        updateNavAndCar(nav = false, car = false)
     }
 
     /** 지금 시점의 통화 모드를 다시 읽는다(포커스 손실 직후처럼 콜백보다 먼저 판단해야 할 때). */
@@ -102,16 +113,33 @@ class NavPromptWatcher(
         if (!started) return
         val prompts = LinkedHashSet<String>()
         var interruption: String? = null
+        var nav = false
+        var car = false
         for (config in configs) {
             val usage = usageRegex.find(config.audioAttributes.toString())?.groupValues?.get(1) ?: continue
+            if (usage == NAV_GUIDANCE_USAGE) nav = true
+            if (usage in CAR_SOUND_USAGES) car = true
             when (usage) {
                 in PROMPT_USAGES -> prompts += usage
                 in INTERRUPT_USAGES -> interruption = interruption ?: usage
             }
         }
         playbackInterruption = interruption
+        // 보정 해제(차량 경고음)를 먼저 알려야 같은 콜백에서 내비가 함께 시작돼도 올라가지 않는다
+        updateNavAndCar(nav, car)
         updatePrompt(prompts)
         updateInterruption()
+    }
+
+    private fun updateNavAndCar(nav: Boolean, car: Boolean) {
+        if (car != carSoundActive) {
+            carSoundActive = car
+            listener.onCarSoundChanged(car)
+        }
+        if (nav != navGuidanceActive) {
+            navGuidanceActive = nav
+            listener.onNavGuidanceChanged(nav)
+        }
     }
 
     private fun onRecording(configs: List<AudioRecordingConfiguration>) {
@@ -152,6 +180,11 @@ class NavPromptWatcher(
 
     companion object {
         private val usageRegex = Regex("usage=(\\S+)")
+
+        const val NAV_GUIDANCE_USAGE = "USAGE_ASSISTANCE_NAVIGATION_GUIDANCE"
+
+        /** Android 로 재생되는 차량 경고음. 이 소리가 나는 동안은 티맵 보정을 바로 내린다. */
+        private val CAR_SOUND_USAGES = setOf("USAGE_SAFETY", "USAGE_VEHICLE_STATUS", "USAGE_EMERGENCY")
 
         /** 음악을 계속 들려도 되는 짧은 안내음. 차량 안전 경고(SAFETY 등)는 넣지 않는다. */
         private val PROMPT_USAGES =

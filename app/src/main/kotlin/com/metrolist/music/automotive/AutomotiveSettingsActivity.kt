@@ -93,7 +93,6 @@ class AutomotiveSettingsActivity : ComponentActivity() {
                     onLogoutClick = { performLogout() },
                     onSelectAudioQuality = { quality -> saveAudioQuality(quality) },
                     onSelectBaseBoost = { db -> saveBaseBoost(db) },
-                    onSelectDuckBoost = { db -> saveDuckBoost(db) },
                     onRestartClick = { restartApp() }
                 )
             }
@@ -225,17 +224,6 @@ class AutomotiveSettingsActivity : ComponentActivity() {
     }
 
     /**
-     * 네비 안내/경고음 덕킹 동안 적용할 보상 부스트(dB)를 저장한다.
-     */
-    private fun saveDuckBoost(db: Int) {
-        lifecycleScope.launch {
-            dataStore.edit { prefs ->
-                prefs[com.metrolist.music.constants.DuckBoostDbKey] = db.coerceIn(0, 20)
-            }
-        }
-    }
-
-    /**
      * 앱 프로세스를 재시작한다. 차량 환경에서는 MainActivity(모바일 UI)를 띄우면 안 되고,
      * 설정 화면을 닫고 프로세스만 종료하면 차량 시스템이 미디어 앱을 다시 연결한다.
      */
@@ -245,6 +233,8 @@ class AutomotiveSettingsActivity : ComponentActivity() {
             stopService(android.content.Intent(this, com.metrolist.music.playback.MusicService::class.java))
         }
         Toast.makeText(this, "재시작 중...", Toast.LENGTH_SHORT).show()
+        // 서라운드 인식 실험 중이면 결과를 남기고 감시를 푼 뒤 끝낸다
+        SurroundProbe.stopBlocking("앱 재시작", timeoutMs = 2_000)
         finish()
         // 프로세스 종료 → 차량이 미디어 앱을 새로 연결
         Runtime.getRuntime().exit(0)
@@ -268,7 +258,6 @@ private fun SettingsScreen(
     onLogoutClick: () -> Unit,
     onSelectAudioQuality: (AudioQuality) -> Unit,
     onSelectBaseBoost: (Int) -> Unit,
-    onSelectDuckBoost: (Int) -> Unit,
     onRestartClick: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -733,9 +722,9 @@ private fun SettingsScreen(
                 }
             }
 
-            // 안내음(티맵 경고 등) 대응 카드
+            // 티맵 소리 날 때 음악 크기 유지(티맵 보정) 카드
             Spacer(modifier = Modifier.height(16.dp))
-            NavPromptModeCard(onSelectDuckBoost = onSelectDuckBoost)
+            NavCompCard()
 
             // 오디오 진단 카드 (경고음 때 음악이 작아지는 원인 기록)
             Spacer(modifier = Modifier.height(16.dp))

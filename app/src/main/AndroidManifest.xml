@@ -15,6 +15,11 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- 오디오 진단: 기어 상태(normal 권한) -->
     <uses-permission android:name="android.car.permission.CAR_POWERTRAIN" />
+    <!-- 서라운드 인식 실험: 더 많은 차량 속성을 읽기 위한 normal 권한(읽기 전용) -->
+    <uses-permission android:name="android.car.permission.CAR_INFO" />
+    <uses-permission android:name="android.car.permission.CAR_EXTERIOR_ENVIRONMENT" />
+    <uses-permission android:name="android.car.permission.READ_CAR_DISPLAY_UNITS" />
+    <uses-permission android:name="android.car.permission.CAR_ENERGY_PORTS" />
     <uses-feature
         android:name="android.hardware.type.automotive"
         android:required="true" />
