@@ -25,6 +25,10 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
 import com.metrolist.music.BuildConfig
+import com.metrolist.music.playback.MusicOutputChannel
+import com.metrolist.music.playback.NavExperimentConfig
+import com.metrolist.music.playback.NavExperimentState
+import com.metrolist.music.playback.hasOwnMarker
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -61,6 +65,9 @@ import kotlin.math.log10
  *  - E: 앱 출력 게인 자체가 줄어듦 → 앱 쪽 원인.
  *  - T: 앱이 직접 낸 맞추기 신호(NavProbe).
  *
+ * 우리 소리(맞추기 신호, 묻힘 없애기 실험의 상시 내비 신호, 내비/음성 채널로 돌린 음악)는 표식을 달고 나오며
+ * OwnPlayerClassifier 가 '다른 소리'와 가른다. 실험 중에도 티맵 소리는 그대로 '다른 소리'로 남는다.
+ *
  * 앱 PCM 레벨은 곡 내용에 따라 수 dB씩 흔들리므로 판정은 절대 레벨이 아니라 앱이 적용한
  * 게인(프로세서/enhancer 게인 + 메인 플레이어의 기본 volume + 티맵 보정의 쉬는 레벨)으로 한다.
  * 티맵 보정이 내비 소리 동안 올리는 몫(boost)은 게인에 넣지 않고 구간 이벤트로만 남긴다. 곡 전환이나 볼륨 조작으로
@@ -77,6 +84,8 @@ object AudioDiag {
     private const val KEY_CALIB_ANSWERS = "calib_answers"
     private const val KEY_CALIB_FINGERPRINT = "calib_fingerprint"
     private const val MAX_CALIB_ANSWERS = 20
+    private const val KEY_EXP_ANSWERS = "exp_answers"
+    private const val MAX_EXP_ANSWERS = 30
 
     private const val MAX_EVENTS = 3000
     private const val MAX_EPISODES = 200
@@ -90,7 +99,6 @@ object AudioDiag {
     private const val CHECK_INTERVAL_MS = 250L
     private const val FILE_LIMIT_BYTES = 1_000_000L
     private const val GAIN_DROP_THRESHOLD_DB = 1.0f
-    private const val NAV_USAGE = "USAGE_ASSISTANCE_NAVIGATION_GUIDANCE"
 
     val SURROUND_TAGS = listOf("미지정", "끔", "낮음", "표준", "높음")
     const val SURROUND_OFF = "끔"
@@ -117,6 +125,17 @@ object AudioDiag {
     @Volatile
     private var navCompLabel: String = "끔"
 
+    // 묻힘 없애기 실험 설정(MusicService 가 알려 줌). experimentTag 는 공백 없는 짧은 이름(에피소드 머리줄·집계용).
+    @Volatile
+    private var experimentTag: String = NavExperimentConfig().tag
+
+    @Volatile
+    private var experimentLabel: String = NavExperimentConfig().label
+
+    // 실험 카드가 마지막으로 확인한 우리 음악의 출력 장치(리포트용)
+    @Volatile
+    private var lastMusicOutput: String = "(확인 안 함)"
+
     private lateinit var appContext: Context
     private var handler: Handler? = null
     private var audioManager: AudioManager? = null
@@ -138,9 +157,19 @@ object AudioDiag {
     private var frameHead = 0
     private var frameCount = 0
 
-    private class OtherPlayer(val usage: String, val content: String, val since: Long, val device: String, val self: Boolean)
+    private class OtherPlayer(
+        val usage: String,
+        val content: String,
+        val since: Long,
+        val device: String,
+        val own: OwnPlayerClassifier.Kind?,
+    ) {
+        val self: Boolean
+            get() = own != null
+    }
 
     private val otherPlayers = HashMap<String, OtherPlayer>()
+    private val ownPlayers = OwnPlayerClassifier()
     private var mediaPlayerCount = 0
     private var transientFocusLoss = false
     private var probeSignalOn = false
@@ -171,6 +200,8 @@ object AudioDiag {
         val startWall: Long,
         val baselineGainDb: Float?,
         val streamVolumeBefore: String,
+        // 열릴 때의 실험 설정(머리줄·집계는 소리가 난 때 기준)
+        val experimentTag: String,
     ) {
         val triggers = LinkedHashSet<String>()
         val focusCodes = mutableListOf<Int>()
@@ -438,6 +469,7 @@ object AudioDiag {
         val now = SystemClock.elapsedRealtime()
         post {
             probeSignalOn = on
+            ownPlayers.announce(OwnPlayerClassifier.Kind.PROBE, on, now)
             if (!enabled) return@post
             if (on) {
                 record("맞추기 신호 시작: $label")
@@ -448,6 +480,69 @@ object AudioDiag {
         }
     }
 
+    /** 상시 내비 신호(NavSignalKeeper)의 무음 트랙을 틀기 직전(on)과 멈춘 직후. 그 트랙은 우리 소리로 본다. */
+    fun onKeeperTrack(on: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        post { ownPlayers.announce(OwnPlayerClassifier.Kind.KEEPER, on, now) }
+    }
+
+    /**
+     * 음악 출력 채널(실험). 미디어가 아니면 그 usage 의 표식 붙은 플레이어를 우리 음악으로 본다. 플레이어의 속성을
+     * 바꾸기 전에 불러야 새 오디오 트랙이 나타날 때 이미 알고 있다.
+     */
+    fun setMusicChannel(channel: MusicOutputChannel) {
+        val usage = channel.usageName.takeIf { channel != MusicOutputChannel.MEDIA }
+        post { ownPlayers.musicUsage = usage }
+    }
+
+    /** 묻힘 없애기 실험 설정. label 은 이벤트·리포트, tag 는 에피소드 머리줄·집계. */
+    fun setExperiment(label: String, tag: String) {
+        experimentTag = tag
+        if (label == experimentLabel) return
+        experimentLabel = label
+        event("실험: $label")
+    }
+
+    /** 실험 카드가 확인한 우리 음악의 실제 출력 장치. 바뀔 때만 이벤트로 남긴다. */
+    fun onMusicOutput(device: String, channelLabel: String) {
+        val line = "$device (채널=$channelLabel)"
+        if (line == lastMusicOutput) return
+        lastMusicOutput = line
+        event("실험: 지금 음악 출력 = $line")
+    }
+
+    /**
+     * 지금 우리 음악이 나가는 장치(실험 카드용, 아무 스레드). 고른 채널의 usage 로 재생 중인 플레이어 — 미디어면 표식
+     * 없는 것, 아니면 표식 붙은 것(같은 채널의 상시 신호도 같은 장치로 나간다) — 의 장치 주소. 없으면 null.
+     */
+    fun musicOutputDevices(channel: MusicOutputChannel): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return "확인 불가(Android 11 미만)"
+        val am = audioManager ?: return null
+        val configs = runCatching { am.activePlaybackConfigurations }.getOrNull() ?: return null
+        val wantMarked = channel != MusicOutputChannel.MEDIA
+        return configs
+            .filter {
+                val attrs = it.audioAttributes
+                usageRegex.find(attrs.toString())?.groupValues?.get(1) == channel.usageName && attrs.hasOwnMarker() == wantMarked
+            }.mapNotNull { config -> runCatching { config.audioDeviceInfo }.getOrNull() }
+            .map { device -> device.address.ifEmpty { deviceName(device) } }
+            .distinct()
+            .takeIf { it.isNotEmpty() }
+            ?.joinToString(", ")
+    }
+
+    /** 실험 질문에 답함. 최근 답 30개를 리포트의 [묻힘 없애기 실험]에 남긴다. */
+    fun onExperimentAnswer(question: String, answer: String, stateLabel: String) {
+        if (!::appContext.isInitialized) return
+        val line = "${SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date())} $question → $answer ($stateLabel)"
+        val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        synchronized(lock) {
+            val answers = (storedLines(prefs, KEY_EXP_ANSWERS) + line).takeLast(MAX_EXP_ANSWERS)
+            prefs.edit().putString(KEY_EXP_ANSWERS, answers.joinToString("\n")).apply()
+        }
+        event("실험 답: $question → $answer ($stateLabel)")
+    }
+
     /** 맞추기 질문에 답함. 최근 답 20개와 그때의 차량 소프트웨어 지문을 리포트 머리에 남긴다. */
     fun onCalibrationAnswer(question: String, answer: String, cfgLabel: String) {
         if (!::appContext.isInitialized) return
@@ -455,7 +550,7 @@ object AudioDiag {
         val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         synchronized(lock) {
             val answers =
-                (calibrationAnswers(prefs) + line).takeLast(MAX_CALIB_ANSWERS)
+                (storedLines(prefs, KEY_CALIB_ANSWERS) + line).takeLast(MAX_CALIB_ANSWERS)
             prefs
                 .edit()
                 .putString(KEY_CALIB_ANSWERS, answers.joinToString("\n"))
@@ -465,8 +560,8 @@ object AudioDiag {
         event("맞추기 답: $question → $answer ($cfgLabel)")
     }
 
-    private fun calibrationAnswers(prefs: SharedPreferences): List<String> =
-        prefs.getString(KEY_CALIB_ANSWERS, null)?.split('\n')?.filter { it.isNotBlank() }.orEmpty()
+    private fun storedLines(prefs: SharedPreferences, key: String): List<String> =
+        prefs.getString(key, null)?.split('\n')?.filter { it.isNotBlank() }.orEmpty()
 
     /** 덕킹 회피 모드에서 -2 를 받고도 멈추지 않고 포커스만 양보함. */
     fun onYield() {
@@ -586,9 +681,11 @@ object AudioDiag {
         val now = SystemClock.elapsedRealtime()
         val seen = HashMap<String, OtherPlayer>()
         var media = 0
-        // 맞추기 신호 트랙은 한 번에 하나뿐 — 이미 우리 신호로 잡힌 트랙이 목록에 남아 있으면 새 내비 소리는 티맵이다
-        var selfClaimed =
-            configs.any { c -> piidRegex.find(c.toString())?.groupValues?.get(1)?.let { otherPlayers[it]?.self } == true }
+        // 이미 우리 것으로 잡힌 플레이어(종류별). 켜져 있다고 알려진 개수를 넘는 새 플레이어는 티맵 등 남의 소리다
+        val claimed = HashMap<OwnPlayerClassifier.Kind, Int>()
+        configs.forEach { c ->
+            piidRegex.find(c.toString())?.groupValues?.get(1)?.let { otherPlayers[it]?.own }?.let { claimed[it] = (claimed[it] ?: 0) + 1 }
+        }
         configs.forEachIndexed { index, config ->
             val attrs = config.audioAttributes
             val attrText = attrs.toString()
@@ -601,17 +698,17 @@ object AudioDiag {
             val key = piidRegex.find(config.toString())?.groupValues?.get(1) ?: "$usage#$index"
             val content = contentRegex.find(attrText)?.groupValues?.get(1) ?: "?"
             seen[key] = otherPlayers[key] ?: run {
-                val ours = probeSignalOn && usage == NAV_USAGE && !selfClaimed && hasProbeCapturePolicy(attrs)
-                if (ours) selfClaimed = true
-                OtherPlayer(usage, content, now, deviceOf(config), self = ours)
+                val own = ownPlayers.classify(usage, hasProbeCapturePolicy(attrs), claimed, now)
+                if (own != null) claimed[own] = (claimed[own] ?: 0) + 1
+                OtherPlayer(usage, content, now, deviceOf(config), own)
             }
         }
 
         for ((key, player) in seen) {
             if (key in otherPlayers) continue
-            if (player.self) {
-                record("맞추기 신호 재생: ${player.usage}${player.device}")
-                episode?.triggers?.add("맞추기 신호")
+            if (player.own != null) {
+                record("${player.own.label} 재생: ${player.usage}${player.device}")
+                if (player.own == OwnPlayerClassifier.Kind.PROBE) episode?.triggers?.add("맞추기 신호")
                 continue
             }
             record("다른 소리 시작: ${player.usage} (${player.content})${player.device}")
@@ -620,7 +717,7 @@ object AudioDiag {
         }
         for ((key, player) in otherPlayers) {
             if (key in seen) continue
-            record("${if (player.self) "맞추기 신호" else "다른 소리"} 끝: ${player.usage} (${now - player.since}ms)")
+            record("${player.own?.label ?: "다른 소리"} 끝: ${player.usage} (${now - player.since}ms)")
             signals.lastOrNull { it.key == key && it.endTime == null }?.endTime = now
         }
         otherPlayers.clear()
@@ -632,7 +729,7 @@ object AudioDiag {
         }
     }
 
-    // NavProbe 는 ALLOW_CAPTURE_BY_NONE 으로 튼다(익명 사본에도 BY_ALL/BY_NONE 으로 남음). BY_ALL 이면 확실히 남의 소리다.
+    // 우리 소리는 ALLOW_CAPTURE_BY_NONE 으로 튼다(익명 사본에도 BY_ALL/BY_NONE 으로 남음). BY_ALL 이면 확실히 남의 소리다.
     private fun hasProbeCapturePolicy(attrs: AudioAttributes): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
             attrs.allowedCapturePolicy == AudioAttributes.ALLOW_CAPTURE_BY_NONE
@@ -660,6 +757,7 @@ object AudioDiag {
                 startWall = System.currentTimeMillis(),
                 baselineGainDb = baseline.map { it.second }.medianOrNull(),
                 streamVolumeBefore = streamVolume(),
+                experimentTag = experimentTag,
             )
         ep.triggers += trigger
         ep.compensationApplied = compensationOn
@@ -684,7 +782,8 @@ object AudioDiag {
         val ep = episode
         if (ep != null) {
             val now = SystemClock.elapsedRealtime()
-            val active = otherPlayers.isNotEmpty() || transientFocusLoss || probeSignalOn
+            // 상시 내비 신호·실험 채널의 음악은 계속 재생되므로 에피소드를 붙잡지 않는다
+            val active = otherPlayers.values.any { !it.self } || transientFocusLoss || probeSignalOn
             if (active) ep.lastActive = now
             if (now - ep.lastActive >= HANG_MS || now - ep.start >= MAX_EPISODE_MS) {
                 closeEpisode(now)
@@ -716,7 +815,9 @@ object AudioDiag {
         val text =
             buildString {
                 append("#${ep.id} [${verdict.cls}${levelTag(ep.wasPlaying, measured)}] ${timeFormat.format(Date(ep.startWall))}")
-                append(" (${"%.1f".format(Locale.US, (now - ep.start) / 1000f)}초) | ${contextLine()}\n")
+                // 에피소드 도중 실험 설정이 바뀌었으면 섞인 구간으로 남긴다(집계에서도 따로 한 줄)
+                val expTag = experimentTag.let { cur -> if (cur == ep.experimentTag) cur else "${ep.experimentTag}→$cur" }
+                append(" (${"%.1f".format(Locale.US, (now - ep.start) / 1000f)}초) | ${contextLine(expTag)}\n")
                 append("  트리거: ${ep.triggers.joinToString(", ")}")
                 if (ep.markers > 0) append(" (줄어듦 표시 ${ep.markers}회)")
                 append('\n')
@@ -887,8 +988,8 @@ object AudioDiag {
             else -> "재생 중 아님(레벨 데이터 없음)"
         }
 
-    private fun contextLine(): String =
-        "서라운드=$surroundTag 대응=$navCompTag 기어=${car?.gear ?: "?"} 상태=${car?.driving ?: "?"} 오프로드=${offloadActual ?: "?"}"
+    private fun contextLine(expTag: String = experimentTag): String =
+        "서라운드=$surroundTag 대응=$navCompTag 기어=${car?.gear ?: "?"} 상태=${car?.driving ?: "?"} 오프로드=${offloadActual ?: "?"} 실험=$expTag"
 
     private fun storeEpisode(text: String) {
         synchronized(lock) {
@@ -1003,6 +1104,7 @@ object AudioDiag {
     private val headerRegex = Regex("^#\\d+ \\[([A-ETR])(·재생안함|·측정불가)?\\]")
     private val surroundRegex = Regex("서라운드=(\\S+)")
     private val modeRegex = Regex("대응=(\\S+)")
+    private val experimentRegex = Regex("실험=(\\S+)")
 
     /** 저장된 에피소드 목록에서 판정 등급 × 서라운드 표를 만든다(재생 중이던 에피소드만). */
     fun summaryText(): String {
@@ -1018,12 +1120,13 @@ object AudioDiag {
             val cls = header.groupValues[1].first()
             val surround = surroundRegex.find(text)?.groupValues?.get(1) ?: "?"
             val mode = modeRegex.find(text)?.groupValues?.get(1) ?: "끔"
-            val row = table.getOrPut("서라운드=$surround 대응=$mode") { sortedMapOf() }
+            val experiment = experimentRegex.find(text)?.groupValues?.get(1)?.takeIf { it != "끔" }?.let { " 실험=$it" }.orEmpty()
+            val row = table.getOrPut("서라운드=$surround 대응=$mode$experiment") { sortedMapOf() }
             row[cls] = (row[cls] ?: 0) + 1
         }
         if (table.isEmpty()) return "집계: 음악 재생 중 기록된 에피소드 없음 (재생 안 할 때 ${notPlaying}건)"
         return buildString {
-            append("집계(음악 재생 중, 서라운드·대응 모드별):\n")
+            append("집계(음악 재생 중, 서라운드·대응 모드·실험별):\n")
             table.forEach { (key, row) ->
                 append("  $key: ${row.entries.joinToString(" ") { "${it.key}=${it.value}" }}\n")
             }
@@ -1042,6 +1145,7 @@ object AudioDiag {
             append("A=Android 신호 없음(차량 내부 감쇠) B=Android 안내음/경고음 감지(보상 후보) C=CAN_DUCK 수신 ")
             append("D=포커스 손실(일시정지) E=앱 게인 감소(앱 원인) T=맞추기 신호 R=덕킹 회피 동작\n\n")
             append(navCompSection())
+            append(experimentSection())
             append("[환경]\n$snap\n\n")
             if (::appContext.isInitialized) append(SurroundProbe.reportSection(appContext))
             append("[${summaryText()}]\n")
@@ -1055,7 +1159,7 @@ object AudioDiag {
 
     private fun navCompSection(): String {
         val prefs = if (::appContext.isInitialized) appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE) else null
-        val answers = prefs?.let { synchronized(lock) { calibrationAnswers(it) } }.orEmpty()
+        val answers = prefs?.let { synchronized(lock) { storedLines(it, KEY_CALIB_ANSWERS) } }.orEmpty()
         val calibFingerprint = prefs?.getString(KEY_CALIB_FINGERPRINT, null)
         val fingerprintMatch =
             when (calibFingerprint) {
@@ -1063,13 +1167,33 @@ object AudioDiag {
                 Build.FINGERPRINT -> "예"
                 else -> "아니오 (맞춘 때 $calibFingerprint)"
             }
-        val gate = if (surroundTag == SURROUND_OFF) "올리지 않음(서라운드 끔 — 평소 크기는 그대로)" else "올림 허용"
+        val gate =
+            when {
+                experimentTag != NavExperimentConfig().tag -> "올리지 않음(묻힘 없애기 실험 중 — 평소 크기는 그대로)"
+                surroundTag == SURROUND_OFF -> "올리지 않음(서라운드 끔 — 평소 크기는 그대로)"
+                else -> "올림 허용"
+            }
         return buildString {
             append("[티맵 보정]\n")
             append("설정: $navCompLabel\n")
             append("서라운드 표시: $surroundTag → $gate\n")
             append("맞춘 기준 지문 일치: $fingerprintMatch\n")
             append("최근 맞추기 답(최대 ${MAX_CALIB_ANSWERS}개, 오래된 순):\n")
+            if (answers.isEmpty()) append("  (없음)\n") else answers.forEach { append("  ").append(it).append('\n') }
+            append('\n')
+        }
+    }
+
+    private fun experimentSection(): String {
+        val prefs = if (::appContext.isInitialized) appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE) else null
+        val answers = prefs?.let { synchronized(lock) { storedLines(it, KEY_EXP_ANSWERS) } }.orEmpty()
+        return buildString {
+            append("[묻힘 없애기 실험]\n")
+            append("지금 상태: $experimentLabel\n")
+            if (experimentTag != NavExperimentConfig().tag) append("실험 중: 볼륨 휠이 내비 볼륨을 바꿀 수 있음(끝나면 티맵 안내 볼륨 확인)\n")
+            append("상시 신호 동작: ${NavExperimentState.keeperStatus.value}\n")
+            append("마지막으로 확인한 음악 출력: $lastMusicOutput\n")
+            append("최근 실험 답(최대 ${MAX_EXP_ANSWERS}개, 오래된 순):\n")
             if (answers.isEmpty()) append("  (없음)\n") else answers.forEach { append("  ").append(it).append('\n') }
             append('\n')
         }

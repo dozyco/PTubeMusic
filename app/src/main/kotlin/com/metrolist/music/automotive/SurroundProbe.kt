@@ -23,6 +23,9 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import android.provider.Settings
+import com.metrolist.music.playback.MusicOutputChannel
+import com.metrolist.music.playback.NavExperimentState
+import com.metrolist.music.playback.hasOwnMarker
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -509,10 +512,18 @@ object SurroundProbe {
                     runCatching { am.isSurroundFormatEnabled(format).toString() }.getOrElse { "조회 실패(${it.javaClass.simpleName})" }
             }
             runCatching {
+                // 실험 채널(내비/음성 명령)이면 우리 음악은 그 usage 에 표식(ALLOW_CAPTURE_BY_NONE)이 붙어 나간다 —
+                // AudioDiag.musicOutputDevices 와 같은 규칙. 미디어는 예전처럼 USAGE_MEDIA 전부.
+                val channel = NavExperimentState.applied.value.channel
                 val routes =
                     am.activePlaybackConfigurations
-                        .filter { usageRegex.find(it.audioAttributes.toString())?.groupValues?.get(1) == "USAGE_MEDIA" }
-                        .map { config -> config.audioDeviceInfo?.let { "${it.id}/${it.type}/${it.address}" } ?: "?" }
+                        .filter {
+                            val attrs = it.audioAttributes
+                            usageRegex.find(attrs.toString())?.groupValues?.get(1) == channel.usageName &&
+                                (channel == MusicOutputChannel.MEDIA || attrs.hasOwnMarker())
+                        }.map { config -> config.audioDeviceInfo?.let { "${it.id}/${it.type}/${it.address}" } ?: "?" }
+                        .distinct()
+                result["audio:음악 출력 채널"] = channel.label
                 result["audio:음악 출력 경로"] = routes.sorted().joinToString(",").ifEmpty { "(재생 중 아님)" }
             }
         }

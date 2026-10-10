@@ -297,10 +297,11 @@ class NavGainController(
 
     fun setBypass(value: Boolean) = step { now -> model.setBypass(value, now) }
 
-    fun setBoostAllowed(allowed: Boolean) {
+    /** 서라운드 '끔' 표시나 묻힘 없애기 실험 중이면 올리지 않는다. reason 은 이벤트에 남길 이유. */
+    fun setBoostAllowed(allowed: Boolean, reason: String) {
         if (released || boostAllowed == allowed) return
         boostAllowed = allowed
-        onEvent(if (allowed) "티맵 보정: 올림 허용(서라운드 켬/미지정)" else "티맵 보정: 올리지 않음(서라운드 '끔' 표시 — 평소 크기는 그대로)")
+        onEvent(if (allowed) "티맵 보정: 올림 허용($reason)" else "티맵 보정: 올리지 않음($reason — 평소 크기는 그대로)")
         step { now -> model.setBoostAllowed(allowed, now) }
     }
 

@@ -169,6 +169,11 @@ const val DEFAULT_NAV_COMP_ATTACK_MS = 40
 const val DEFAULT_NAV_COMP_HOLD_MS = 450
 const val DEFAULT_NAV_COMP_RELEASE_MS = 800
 
+// 묻힘 없애기 실험(실험용, playback/NavExperiment). 값은 enum 이름이고, 없거나 모르는 값이면 기본(끔 / 미디어).
+// 상시 내비 신호: NavSignalMode, 음악 출력 채널: MusicOutputChannel.
+val NavExpSignalModeKey = stringPreferencesKey("navExpSignalMode")
+val NavExpMusicChannelKey = stringPreferencesKey("navExpMusicChannel")
+
 enum class LoudnessLevel(
     val targetLufs: Float
 ) {
