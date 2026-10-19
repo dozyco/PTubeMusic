@@ -12,9 +12,13 @@ internal data class CachedStreamUrl(
 )
 
 internal class StreamUrlCache(
-    private val maxEntries: Int = 500,
+    private val maxEntries: Int = DEFAULT_MAX_ENTRIES,
     private val currentTimeMillis: () -> Long = System::currentTimeMillis,
 ) {
+    companion object {
+        const val DEFAULT_MAX_ENTRIES = 500
+    }
+
     private data class Entry(
         val stream: CachedStreamUrl,
         val expiresAtMillis: Long,
@@ -69,6 +73,43 @@ internal class StreamUrlCache(
                 Entry(
                     stream = CachedStreamUrl(url, requestHeaders.toMap(), clientName),
                     expiresAtMillis = expiresAtMillis,
+                )
+            return true
+        }
+    }
+
+    /**
+     * 재생 중 거부된 [expectedUrl] 을 같은 파일의 새 URL 로 바꾼다. 그사이 다른 URL 로 바뀌었으면(새로 해석됨)
+     * 건드리지 않는다. 세대를 올려 진행 중이던 해석이 옛 결과로 덮어쓰지 못하게 한다.
+     * [onlyIfPresent] 면 항목이 지금도 [expectedUrl] 일 때만 바꾼다(무효화 뒤 시작된 폴백 해석과 겹치지 않게).
+     */
+    fun replaceUrl(
+        mediaId: String,
+        expectedUrl: String,
+        newUrl: String,
+        requestHeaders: Map<String, String>? = null,
+        clientName: String? = null,
+        expiresInSeconds: Int? = null,
+        onlyIfPresent: Boolean = false,
+    ): Boolean {
+        val expiresAtMillis =
+            expiresInSeconds?.let { seconds ->
+                runCatching { Math.addExact(currentTimeMillis(), seconds.coerceAtLeast(0).toLong() * 1_000L) }
+                    .getOrDefault(Long.MAX_VALUE)
+            }
+        synchronized(entries) {
+            val current = entries[mediaId]
+            if (current == null && onlyIfPresent) return false
+            if (current != null && current.stream.url != expectedUrl) return false
+            // 비어 있으면(만료·무효화됨) 새로 넣을 정보가 다 있을 때만 넣는다
+            val headers = requestHeaders ?: current?.stream?.requestHeaders ?: return false
+            val client = clientName ?: current?.stream?.clientName ?: return false
+            val expiresAt = expiresAtMillis ?: current?.expiresAtMillis ?: return false
+            advanceGeneration(mediaId)
+            entries[mediaId] =
+                Entry(
+                    stream = CachedStreamUrl(newUrl, headers.toMap(), client),
+                    expiresAtMillis = expiresAt,
                 )
             return true
         }

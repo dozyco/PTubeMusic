@@ -22,6 +22,11 @@ import coil3.request.CachePolicy
 import coil3.request.allowHardware
 import coil3.request.bitmapConfig
 import coil3.request.crossfade
+import coil3.annotation.ExperimentalCoilApi
+import coil3.network.DeDupeConcurrentRequestStrategy
+import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import com.metrolist.music.automotive.ArtDiag
+import com.metrolist.music.utils.ImageHttpClient
 import com.metrolist.innertube.YouTube
 import com.metrolist.innertube.models.ArtistConjunctions
 import com.metrolist.innertube.models.YouTubeLocale
@@ -343,6 +348,7 @@ class App :
     @Volatile
     private var cachedCoilCacheSize: Int? = null
 
+    @OptIn(ExperimentalCoilApi::class)
     override fun newImageLoader(context: PlatformContext): ImageLoader {
         val cacheSize = cachedCoilCacheSize ?: runBlocking {
             dataStore.data.map { it[MaxImageCacheSizeKey] ?: 512 }.first()
@@ -356,6 +362,18 @@ class App :
             .apply {
                 crossfade(!isAutomotive)
                 allowHardware(Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+                // 썸네일 전용 OkHttp(호스트당 8, 타임아웃 명시)를 차량 아트 provider 와 같이 쓰고,
+                // 같은 URL 을 동시에 요청하면(목록·미니플레이어 등) 한 번만 받는다.
+                components {
+                    add(
+                        OkHttpNetworkFetcherFactory(
+                            callFactory = { ImageHttpClient.client },
+                            concurrentRequestStrategy = { DeDupeConcurrentRequestStrategy() },
+                        ),
+                    )
+                }
+                // 진단 리포트 [썸네일] 섹션용 성공·실패 집계
+                eventListenerFactory(ArtDiag.coilEventListenerFactory)
                 // 차량: RGB_565(픽셀당 2바이트)로 디코딩 → 기본 ARGB_8888(4바이트) 대비
                 // 비트맵 메모리·GPU 업로드 대역폭 절반. 앨범아트는 알파가 없어 화질 차이 미미하고
                 // 스크롤 중 디코딩 부하가 크게 줄어 렉이 완화된다.

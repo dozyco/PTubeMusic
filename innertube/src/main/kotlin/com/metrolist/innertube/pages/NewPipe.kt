@@ -186,6 +186,53 @@ object NewPipeExtractor {
         }
     }
 
+    /**
+     * 서명 해독 결과. [nTransformed] 는 n 값이 실제로 바뀌었을 때만 true 다(n 변환이 실패하면 서명만 푼
+     * URL 을 그대로 돌려줘 호출한 쪽이 n 을 한 번만 변환할 수 있게 한다).
+     */
+    data class DecipheredUrl(
+        val url: String,
+        val nTransformed: Boolean,
+    )
+
+    /**
+     * [getStreamUrl] 과 같지만 서명 해독과 n 변환을 나눠서 본다. 서명 해독이 실패하면 null.
+     */
+    fun getDecipheredStreamUrl(format: PlayerResponse.StreamingData.Format, videoId: String): DecipheredUrl? {
+        val signedUrl = try {
+            format.url ?: format.signatureCipher?.let { signatureCipher ->
+                val params = parseQueryString(signatureCipher)
+                val obfuscatedSignature = params["s"]
+                    ?: throw ParsingException("Could not parse cipher signature")
+                val signatureParam = params["sp"]
+                    ?: throw ParsingException("Could not parse cipher signature parameter")
+                val url = params["url"]?.let { URLBuilder(it) }
+                    ?: throw ParsingException("Could not parse cipher url")
+                url.parameters[signatureParam] =
+                    YoutubeJavaScriptPlayerManager.deobfuscateSignature(videoId, obfuscatedSignature)
+                url.toString()
+            } ?: return null
+        } catch (e: Exception) {
+            return null
+        }
+        val nBefore = nParam(signedUrl) ?: return DecipheredUrl(signedUrl, nTransformed = false)
+        val transformed = try {
+            YoutubeJavaScriptPlayerManager.getUrlWithThrottlingParameterDeobfuscated(videoId, signedUrl)
+        } catch (e: Exception) {
+            null
+        }
+        val nAfter = transformed?.let(::nParam)
+        return if (transformed != null && nAfter != null && nAfter != nBefore) {
+            DecipheredUrl(transformed, nTransformed = true)
+        } else {
+            DecipheredUrl(signedUrl, nTransformed = false)
+        }
+    }
+
+    private val nParamRegex = Regex("[?&]n=([^&]*)")
+
+    private fun nParam(url: String): String? = nParamRegex.find(url)?.groupValues?.get(1)
+
     fun getStreamUrl(format: PlayerResponse.StreamingData.Format, videoId: String): String? {
         return try {
             val url = format.url ?: format.signatureCipher?.let { signatureCipher ->

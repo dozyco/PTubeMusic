@@ -568,7 +568,9 @@ private fun ThumbnailItem(
                 val artworkUriToUse = if (item.mediaId == currentMediaId && !currentMediaThumbnail.isNullOrBlank()) {
                     currentMediaThumbnail
                 } else {
-                    item.mediaMetadata.artworkUri?.toString()
+                    // artworkUri 는 차량용 provider(content://, 512px)라 큰 플레이어 아트는 https 원본을 쓴다.
+                    item.mediaMetadata.extras?.getString("artwork_uri")?.takeIf { it.isNotBlank() }
+                        ?: item.mediaMetadata.artworkUri?.toString()
                 }
 
                 ThumbnailImage(

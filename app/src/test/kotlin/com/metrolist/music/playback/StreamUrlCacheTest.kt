@@ -104,6 +104,78 @@ class StreamUrlCacheTest {
     }
 
     @Test
+    fun `replaceUrl swaps only the expected url and keeps headers when not given`() {
+        val cache = StreamUrlCache(currentTimeMillis = { 1_000L })
+        val headers = mapOf("User-Agent" to "web")
+        cache.put("song", "https://example.com/old", headers, "WEB_REMIX", expiresInSeconds = 10)
+        val generationBefore = cache.generation("song")
+
+        assertEquals(false, cache.replaceUrl("song", expectedUrl = "https://example.com/other", newUrl = "https://example.com/new"))
+        assertEquals("https://example.com/old", cache["song"]?.url)
+
+        assertEquals(true, cache.replaceUrl("song", expectedUrl = "https://example.com/old", newUrl = "https://example.com/new"))
+        assertEquals(CachedStreamUrl("https://example.com/new", headers, "WEB_REMIX"), cache["song"])
+        // 진행 중이던 해석이 옛 결과로 덮어쓰지 못한다
+        assertEquals(generationBefore + 1, cache.generation("song"))
+    }
+
+    @Test
+    fun `replaceUrl on a missing entry needs full stream details`() {
+        var now = 1_000L
+        val cache = StreamUrlCache(currentTimeMillis = { now })
+
+        assertEquals(false, cache.replaceUrl("song", "https://example.com/old", "https://example.com/new"))
+        assertNull(cache["song"])
+
+        assertEquals(
+            true,
+            cache.replaceUrl("song", "https://example.com/old", "https://example.com/new", emptyMap(), "WEB_REMIX", expiresInSeconds = 10),
+        )
+        assertEquals("https://example.com/new", cache["song"]?.url)
+        now += 10_000L
+        assertNull(cache["song"])
+    }
+
+    @Test
+    fun `replaceUrl carries new headers and client and refuses once the url moved on`() {
+        val cache = StreamUrlCache(currentTimeMillis = { 1_000L })
+        cache.put("song", "https://example.com/u1", mapOf("User-Agent" to "old"), "WEB_REMIX", expiresInSeconds = 10)
+        val newHeaders = mapOf("User-Agent" to "new", "Origin" to "https://music.youtube.com")
+
+        assertEquals(
+            true,
+            cache.replaceUrl("song", "https://example.com/u1", "https://example.com/u2", newHeaders, "WEB_REMIX", expiresInSeconds = 20),
+        )
+        assertEquals(CachedStreamUrl("https://example.com/u2", newHeaders, "WEB_REMIX"), cache["song"])
+        // 이미 다른 URL(u2)로 바뀐 뒤 옛 URL 기준 교체는 거부된다
+        assertEquals(
+            false,
+            cache.replaceUrl("song", "https://example.com/u1", "https://example.com/u3", newHeaders, "WEB_REMIX", expiresInSeconds = 20),
+        )
+        assertEquals("https://example.com/u2", cache["song"]?.url)
+    }
+
+    @Test
+    fun `strict replaceUrl does not insert into an invalidated entry`() {
+        val cache = StreamUrlCache(currentTimeMillis = { 1_000L })
+        cache.put("song", "https://example.com/u1", emptyMap(), "WEB_REMIX", expiresInSeconds = 10)
+        cache.invalidate("song")
+
+        assertEquals(
+            false,
+            cache.replaceUrl("song", "https://example.com/u1", "https://example.com/u2", emptyMap(), "WEB_REMIX", 10, onlyIfPresent = true),
+        )
+        assertNull(cache["song"])
+
+        cache.put("song", "https://example.com/u1", emptyMap(), "WEB_REMIX", expiresInSeconds = 10)
+        assertEquals(
+            true,
+            cache.replaceUrl("song", "https://example.com/u1", "https://example.com/u2", emptyMap(), "WEB_REMIX", 10, onlyIfPresent = true),
+        )
+        assertEquals("https://example.com/u2", cache["song"]?.url)
+    }
+
+    @Test
     fun `invalidation does not reject another media item write`() {
         val cache = StreamUrlCache(currentTimeMillis = { 1_000L })
         val firstGeneration = cache.generation("first")

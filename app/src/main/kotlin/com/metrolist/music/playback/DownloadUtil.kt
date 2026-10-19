@@ -112,6 +112,9 @@ constructor(
                         isExplicit = song?.explicit,
                         isUploaded = song?.isUploaded,
                     ),
+                    // 다운로드 경로에는 pot 거부 안전망(pot 빼고 다시 열기)이 없다. pot 이 첫 요청부터 거부되면 같은 URL 로
+                    // 재시도만 반복하므로 예전처럼 pot 없이 받는다(&range=0-clen 한 번의 요청이라 pot 이 얻는 것도 없다).
+                    attachStreamPot = false,
                 )
             }.getOrThrow()
             val format = playbackData.format

@@ -1148,6 +1148,7 @@ object AudioDiag {
             append(experimentSection())
             append("[환경]\n$snap\n\n")
             if (::appContext.isInitialized) append(SurroundProbe.reportSection(appContext))
+            append(ArtDiag.reportSection())
             append("[${summaryText()}]\n")
             append("포커스 콜백(이번 앱 실행): ${if (focus.isEmpty()) "없음" else focus.entries.joinToString { "${focusName(it.key)}=${it.value}" }}\n\n")
             append("[에피소드 — 최신순, 이전 실행 포함]\n")

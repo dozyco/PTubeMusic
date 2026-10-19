@@ -9,11 +9,13 @@ import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.annotation.DrawableRes
 import androidx.core.net.toUri
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.offline.Download
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
@@ -33,12 +35,14 @@ import com.metrolist.innertube.models.PlaylistItem
 import com.metrolist.innertube.models.SongItem
 import com.metrolist.innertube.models.filterExplicit
 import com.metrolist.innertube.models.filterVideoSongs
+import com.metrolist.innertube.pages.HomePage
 import com.metrolist.innertube.utils.completed
 import com.metrolist.music.R
 import com.metrolist.music.constants.AndroidAutoSectionsOrderKey
 import com.metrolist.music.constants.AndroidAutoYouTubePlaylistsKey
 import com.metrolist.music.constants.HideExplicitKey
 import com.metrolist.music.constants.HideVideoSongsKey
+import com.metrolist.music.constants.InnerTubeCookieKey
 import com.metrolist.music.constants.MediaSessionConstants
 import com.metrolist.music.db.MusicDatabase
 import com.metrolist.music.db.entities.PlaylistEntity
@@ -56,15 +60,22 @@ import com.metrolist.music.utils.reportException
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.guava.future
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import com.metrolist.music.automotive.AlbumArtContentProvider
+import com.metrolist.music.automotive.AudioDiag
 import com.metrolist.music.automotive.LogBuffer
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -75,7 +86,9 @@ constructor(
     val database: MusicDatabase,
     val downloadUtil: DownloadUtil,
 ) : MediaLibrarySession.Callback {
-    private val scope = CoroutineScope(Dispatchers.Main) + Job()
+    // SupervisorJob: 브라우즈 future 하나가 실패해도 이후 차량 요청 전체가 취소되지 않게.
+    private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private val ioScope = scope + Dispatchers.IO
     lateinit var service: MusicService
     var toggleLike: () -> Unit = {}
     var toggleStartRadio: () -> Unit = {}
@@ -84,9 +97,39 @@ constructor(
 
     @Volatile
     private var lastSearchSongs: List<SongItem> = emptyList()
-    @Volatile
-    private var lastRecommendedSongs: List<SongItem> = emptyList()
-    private var lastHomeSections: List<com.metrolist.innertube.pages.HomePage.Section> = emptyList()
+
+    // 차량에 보여준 곡 목록(필터 적용 후) — parentId → 목록. 곡을 누르면 네트워크·DB 없이 이걸 그대로 큐로 쓴다.
+    // 예전엔 누를 때마다 같은 목록을 YouTube 에서 처음부터 다시 받았다(좋아요 목록은 연속 페이지 최대 50회 직렬).
+    private val shownSongLists = CoalescingCache<String, List<SongItem>>(capacity = 12)
+
+    // 홈 피드(4페이지 직렬, 2.5~4초). 열 때마다 다시 받던 것을 10분 캐시하고 동시 요청을 하나로 합친다.
+    // 페이지는 앞 응답의 continuation 토큰이 있어야 다음을 받을 수 있어 병렬화는 불가능하다. 홈이 갱신된 뒤에도
+    // 차량이 들고 있는 예전 폴더·곡을 찾을 수 있게 직전 스냅샷도 보관한다.
+    private val homeFeed = CoalescingCache<String, HomeSnapshot<HomePage.Section>>(capacity = 1, keepPrevious = true)
+
+    // onSetMediaItems 마다 올린다. 누른 곡부터 재생한 뒤 나머지를 붙이는 작업이나 늦게 끝난 이전 선택이
+    // 그 사이 새 선택을 덮지 않게.
+    private val playRequestGeneration = AtomicLong()
+
+    init {
+        // 로그인·로그아웃·계정 변경 시 이전 계정의 홈/목록을 보여주거나 큐로 쓰지 않게 비운다.
+        // 쿠키는 로그인·로그아웃 때만 바뀌므로 추가 요청은 다음에 열 때 1회뿐이다(차량에 다시 그리라고 알리지는 않음).
+        scope.launch {
+            context.dataStore.data
+                .map { it[InnerTubeCookieKey] }
+                .distinctUntilChanged()
+                .drop(1) // 구독 시작 시 현재 값 1회는 건너뜀
+                .collect {
+                    shownSongLists.clear()
+                    homeFeed.clear()
+                    lastSearchSongs = emptyList()
+                    LogBuffer.log("계정(쿠키) 변경 → 브라우즈 캐시 비움")
+                }
+        }
+    }
+
+    private val browseArtSize: Int
+        get() = AlbumArtContentProvider.browseArtSizePx
 
     fun release() {
         scope.cancel()
@@ -104,7 +147,7 @@ constructor(
                     .setTitle(title)
                     .setSubtitle(artists.joinToString(", ") { it.name })
                     .setArtist(artists.joinToString(", ") { it.name })
-                    .setArtworkUri(thumbnail?.toUri()?.let { AlbumArtContentProvider.mapUri(it, size = 544) })
+                    .setArtworkUri(thumbnail?.toUri()?.let { AlbumArtContentProvider.mapUri(it, size = browseArtSize) })
                     .setIsPlayable(true)
                     .setIsBrowsable(false)
                     .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
@@ -130,7 +173,7 @@ constructor(
                     .setTitle(title)
                     .setSubtitle(subtitle)
                     .setArtist(subtitle)
-                    .setArtworkUri(artworkUrl?.toUri()?.let { AlbumArtContentProvider.mapUri(it, size = 544) })
+                    .setArtworkUri(artworkUrl?.toUri()?.let { AlbumArtContentProvider.mapUri(it, size = browseArtSize) })
                     .setIsPlayable(false)
                     .setIsBrowsable(true)
                     .setMediaType(mediaType)
@@ -165,7 +208,11 @@ constructor(
         args: Bundle,
     ): ListenableFuture<SessionResult> {
         when (customCommand.customAction) {
-            MediaSessionConstants.ACTION_TOGGLE_LIKE -> toggleLike()
+            MediaSessionConstants.ACTION_TOGGLE_LIKE -> {
+                toggleLike()
+                // 차에서 좋아요를 바꾸면 좋아요 탭 목록을 다음에 열 때 새로 받는다.
+                shownSongLists.markStale(LIKED_PARENT_ID)
+            }
             MediaSessionConstants.ACTION_TOGGLE_START_RADIO -> toggleStartRadio()
             MediaSessionConstants.ACTION_TOGGLE_LIBRARY -> toggleLibrary()
             MediaSessionConstants.ACTION_TOGGLE_SHUFFLE -> session.player.shuffleModeEnabled =
@@ -200,6 +247,8 @@ constructor(
             extras.keySet().forEach { key ->
                 LogBuffer.log("rootHint: $key = ${extras.get(key)}")
             }
+            // 차량이 원하는 목록 아트 크기(폴스타4 = 256). 브라우즈 카드 아트를 이 크기로 받는다(예전 544 고정).
+            AlbumArtContentProvider.onBrowseRootHint(extras.getInt(MEDIA_ART_SIZE_HINT_KEY, 0))
         } else {
             LogBuffer.log("rootHints 없음 (params or extras null)")
         }
@@ -343,42 +392,8 @@ constructor(
                 }
 
                 MusicService.SONG -> {
-                    val libStart = System.currentTimeMillis()
-                    LogBuffer.log("YouTube.library(FEmusic_liked_videos) 호출 시작 (SONG)")
-                    val songs: List<SongItem> = try {
-                        val result = withTimeoutOrNull(10_000) {
-                            YouTube.library("FEmusic_liked_videos").completed().getOrNull()
-                                ?.items?.filterIsInstance<SongItem>()
-                                ?.filterExplicit(context.dataStore.get(HideExplicitKey, false))
-                                ?.filterVideoSongs(context.dataStore.get(HideVideoSongsKey, false))
-                                ?: emptyList()
-                        } ?: run {
-                            LogBuffer.log("YouTube.library(SONG) 타임아웃 (10초)")
-                            emptyList()
-                        }
-                        LogBuffer.log("YouTube.library(FEmusic_liked_videos) 완료 (SONG), ${System.currentTimeMillis() - libStart}ms, songs=${result.size}")
-                        result
-                    } catch (e: Exception) {
-                        LogBuffer.log("YouTube.library(FEmusic_liked_videos) 실패 (SONG), ${System.currentTimeMillis() - libStart}ms: ${e.message}")
-                        reportException(e)
-                        emptyList()
-                    }
-
-                    val shuffleItem: MediaItem = MediaItem.Builder()
-                        .setMediaId("${MusicService.SONG}/${MusicService.SHUFFLE_ACTION}")
-                        .setMediaMetadata(
-                            MediaMetadata.Builder()
-                                .setTitle(context.getString(R.string.shuffle))
-                                .setArtworkUri(drawableUri(R.drawable.shuffle))
-                                .setIsPlayable(true)
-                                .setIsBrowsable(false)
-                                .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
-                                .build()
-                        ).build()
-
-                    val songItems: List<MediaItem> = songs.map { it.toCarMediaItem(MusicService.SONG) }
-
-                    listOf(shuffleItem) + songItems
+                    val songs = shownSongList(MusicService.SONG).orEmpty()
+                    listOf(shuffleItem(MusicService.SONG)) + songs.map { it.toCarMediaItem(MusicService.SONG) }
                 }
 
                 MusicService.ARTIST -> {
@@ -417,12 +432,10 @@ constructor(
                     artistList.map { artist ->
                         // 그리드 형식 hint 박아서 큰 카드로 표시 (공식 YouTube Music 처럼)
                         // 추가로 ALBUM_ART_URI/ART_URI/DISPLAY_ICON_URI 3개 키에 직접 박아 차량이 고화질 처리하게 함
-                        val artworkUri = artist.thumbnail?.let { url ->
-                            val hiRes = url
-                                .replace(Regex("=w\\d+-h\\d+(-[^=&]*)?"), "=w1080-h1080-l90-rj")
-                                .replace(Regex("=s\\d+(-[^=&]*)?"), "=s1080-l90-rj")
-                            hiRes.toUri()
-                        }?.let { AlbumArtContentProvider.mapUriCrop(it, size = 544) }
+                        // 크기·형식은 provider 가 차량 힌트 크기에 맞춰 바꾼다(정사각형 크롭은 CDN 이 해 줘서 재인코딩 없음).
+                        val artworkUri = artist.thumbnail
+                            ?.toUri()
+                            ?.let { AlbumArtContentProvider.mapUriCrop(it, size = browseArtSize) }
 
                         val extras = android.os.Bundle().apply {
                             putInt("android.media.browse.CONTENT_STYLE_BROWSABLE_HINT", 2)
@@ -520,18 +533,7 @@ constructor(
                         emptyList()
                     } else {
                         try {
-                            val allSections = mutableListOf<com.metrolist.innertube.pages.HomePage.Section>()
-                            var continuation: String? = null
-                            val maxPages = 4
-
-                            for (page in 0 until maxPages) {
-                                val result = YouTube.home(continuation)
-                                    .onFailure { reportException(it) }
-                                    .getOrNull() ?: break
-                                allSections.addAll(result.sections)
-                                continuation = result.continuation
-                                if (continuation == null) break
-                            }
+                            val allSections = homeSections().orEmpty()
 
                             val savedBrowseIds = database.playlistsByCreateDateAsc()
                                 .first()
@@ -562,40 +564,8 @@ constructor(
 
                 MusicService.RECOMMENDED -> {
                     try {
-                        val allSections = mutableListOf<com.metrolist.innertube.pages.HomePage.Section>()
-                        var continuation: String? = null
-                        val maxPages = 4
-
-                        for (page in 0 until maxPages) {
-                            val homeStart = System.currentTimeMillis()
-                            LogBuffer.log("YouTube.home() 호출 시작 (HOME, page=$page)")
-                            val result = withTimeoutOrNull(10_000) {
-                                YouTube.home(continuation)
-                                    .onFailure { LogBuffer.log("YouTube.home() 실패 (HOME, page=$page): ${it.message}"); reportException(it) }
-                                    .getOrNull()
-                            } ?: run {
-                                LogBuffer.log("YouTube.home() 타임아웃 (HOME, page=$page, 10초)")
-                                null
-                            }
-                            LogBuffer.log("YouTube.home() 완료 (HOME, page=$page), ${System.currentTimeMillis() - homeStart}ms, sections=${result?.sections?.size ?: -1}")
-                            if (result == null) break
-                            allSections.addAll(result.sections)
-                            continuation = result.continuation
-                            if (continuation == null) break
-                        }
-
-                        val hideExplicit = context.dataStore.get(HideExplicitKey, false)
-                        val hideVideoSongs = context.dataStore.get(HideVideoSongsKey, false)
-
-                        // 재생용 곡 캐싱 (RECOMMENDED/songId 분기에서 사용)
-                        val allHomeSongs = allSections
-                            .flatMap { it.items }
-                            .filterIsInstance<SongItem>()
-                            .filterExplicit(hideExplicit)
-                            .filterVideoSongs(hideVideoSongs)
-                            .distinctBy { it.id }
-                        lastRecommendedSongs = allHomeSongs
-                        lastHomeSections = allSections   // ← 폴더 클릭 시 재호출 없이 쓰려고 캐싱
+                        // 폴더를 누르면(HOME_SECTION) 이 스냅샷을 그대로 쓰고, 곡을 누르면 여기 곡들이 큐가 된다.
+                        val allSections = homeSections().orEmpty()
 
                         // 홈 탭 = 섹션마다 폴더 하나. 폴더를 누르면 그 섹션 내용이 나오는 2단 구조.
                         val items = mutableListOf<MediaItem>()
@@ -626,7 +596,7 @@ constructor(
                                 .setMediaMetadata(
                                     MediaMetadata.Builder()
                                         .setTitle(title)
-                                        .setArtworkUri(firstThumb?.toUri()?.let { AlbumArtContentProvider.mapUri(it, size = 544) })
+                                        .setArtworkUri(firstThumb?.toUri()?.let { AlbumArtContentProvider.mapUri(it, size = browseArtSize) })
                                         .setIsPlayable(false)
                                         .setIsBrowsable(true)
                                         .setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
@@ -646,296 +616,47 @@ constructor(
 
                 else -> {
                     when {
-                        parentId.startsWith("${MusicService.ARTIST}/") -> {
-                            val artistId = parentId.removePrefix("${MusicService.ARTIST}/")
-                            val artistFetchStart = System.currentTimeMillis()
-                            LogBuffer.log("YouTube.artist($artistId) 호출 시작")
-                            val songs: List<SongItem> = try {
-                                val artistPage = withTimeoutOrNull(10_000) {
-                                    YouTube.artist(artistId).getOrNull()
-                                } ?: run {
-                                    LogBuffer.log("YouTube.artist() 타임아웃 (10초)")
-                                    null
-                                }
-                                LogBuffer.log("YouTube.artist() 완료, ${System.currentTimeMillis() - artistFetchStart}ms, 섹션 수=${artistPage?.sections?.size ?: -1}")
-
-                                // 1단계: 첫 페이지에서 모든 SongItem 모으기
-                                val firstPageSongs = artistPage?.sections
-                                    ?.flatMap { it.items }
-                                    ?.filterIsInstance<SongItem>()
-                                    ?: emptyList()
-                                LogBuffer.log("아티스트 첫 페이지 곡=${firstPageSongs.size}")
-
-                                // 2단계: Songs 섹션의 "더보기" endpoint 찾아서 추가 페이지 받기
-                                val songsSectionEndpoint = artistPage?.sections
-                                    ?.firstOrNull { section ->
-                                        section.items.any { it is SongItem } && section.moreEndpoint != null
-                                    }
-                                    ?.moreEndpoint
-
-                                val moreSongs = mutableListOf<SongItem>()
-                                if (songsSectionEndpoint != null) {
-                                    try {
-                                        val moreStart = System.currentTimeMillis()
-                                        LogBuffer.log("YouTube.artistItems() 호출 시작 (더보기)")
-                                        val firstMorePage = YouTube.artistItems(songsSectionEndpoint).getOrNull()
-                                        LogBuffer.log("YouTube.artistItems() 완료, ${System.currentTimeMillis() - moreStart}ms, items=${firstMorePage?.items?.size ?: -1}")
-
-                                        firstMorePage?.items?.filterIsInstance<SongItem>()?.let { moreSongs.addAll(it) }
-
-                                        // continuation 이 있으면 한 페이지 더 (최대 2페이지로 제한)
-                                        var continuation = firstMorePage?.continuation
-                                        var pageCount = 0
-                                        val maxContinuationPages = 2
-                                        while (continuation != null && pageCount < maxContinuationPages) {
-                                            val contStart = System.currentTimeMillis()
-                                            LogBuffer.log("YouTube.artistItemsContinuation() 호출 시작 (page=${pageCount + 1})")
-                                            val contPage = YouTube.artistItemsContinuation(continuation).getOrNull()
-                                            LogBuffer.log("YouTube.artistItemsContinuation() 완료, ${System.currentTimeMillis() - contStart}ms, items=${contPage?.items?.size ?: -1}")
-                                            if (contPage == null) break
-                                            contPage.items.filterIsInstance<SongItem>().let { moreSongs.addAll(it) }
-                                            continuation = contPage.continuation
-                                            pageCount++
-                                        }
-                                    } catch (e: Exception) {
-                                        LogBuffer.log("artistItems 호출 실패: ${e.message}")
-                                        reportException(e)
-                                    }
+                        parentId.startsWith("${MusicService.ARTIST}/") ||
+                            parentId.startsWith("${MusicService.ALBUM}/") ||
+                            parentId == LIKED_PARENT_ID ||
+                            parentId.startsWith("${MusicService.YOUTUBE_PLAYLIST}/") -> {
+                            val songs =
+                                if (parentId == LIKED_PARENT_ID) {
+                                    // 좋아요가 많으면 다 받는 데 10초를 넘길 수 있다. 화면은 10초만 기다리고(그동안은 셔플만 또는
+                                    // 이전 목록), 로드는 끝까지 진행돼 캐시되므로 다시 열면 합류하거나 캐시를 쓴다.
+                                    withTimeoutOrNull(LIST_REQUEST_TIMEOUT_MS) { shownSongList(parentId) }
+                                        ?: shownSongLists.peek(parentId)
                                 } else {
-                                    LogBuffer.log("Songs 섹션의 moreEndpoint 없음 - 추가 곡 불러오기 생략")
-                                }
-
-                                // 3단계: 합치고 중복 제거, 필터 적용
-                                (firstPageSongs + moreSongs)
-                                    .distinctBy { it.id }
-                                    .filterExplicit(context.dataStore.get(HideExplicitKey, false))
-                                    .filterVideoSongs(context.dataStore.get(HideVideoSongsKey, false))
-                            } catch (e: Exception) {
-                                LogBuffer.log("ARTIST 분기 전체 실패: ${e.message}")
-                                reportException(e)
-                                emptyList()
-                            }
-
-                            LogBuffer.log("아티스트($artistId) 곡 개수: ${songs.size}, 첫 곡=${songs.firstOrNull()?.title}")
-
-                            val shuffleItem: MediaItem = MediaItem.Builder()
-                                .setMediaId("$parentId/${MusicService.SHUFFLE_ACTION}")
-                                .setMediaMetadata(
-                                    MediaMetadata.Builder()
-                                        .setTitle(context.getString(R.string.shuffle))
-                                        .setArtworkUri(drawableUri(R.drawable.shuffle))
-                                        .setIsPlayable(true)
-                                        .setIsBrowsable(false)
-                                        .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
-                                        .build()
-                                ).build()
-
-                            val songItems: List<MediaItem> = songs.map { it.toCarMediaItem(parentId) }
-
-                            listOf(shuffleItem) + songItems
-                        }
-
-                        parentId.startsWith("${MusicService.ALBUM}/") -> {
-                            val albumId = parentId.removePrefix("${MusicService.ALBUM}/")
-                            val songs: List<SongItem> = try {
-                                withTimeoutOrNull(10_000) {
-                                    YouTube.album(albumId).getOrNull()?.songs
-                                        ?.filterExplicit(context.dataStore.get(HideExplicitKey, false))
-                                        ?.filterVideoSongs(context.dataStore.get(HideVideoSongsKey, false))
-                                        ?: emptyList()
-                                } ?: run {
-                                    LogBuffer.log("YouTube.album() 타임아웃 (10초)")
-                                    emptyList()
-                                }
-                            } catch (e: Exception) {
-                                reportException(e)
-                                emptyList()
-                            }
-
-                            val shuffleItem: MediaItem = MediaItem.Builder()
-                                .setMediaId("$parentId/${MusicService.SHUFFLE_ACTION}")
-                                .setMediaMetadata(
-                                    MediaMetadata.Builder()
-                                        .setTitle(context.getString(R.string.shuffle))
-                                        .setArtworkUri(drawableUri(R.drawable.shuffle))
-                                        .setIsPlayable(true)
-                                        .setIsBrowsable(false)
-                                        .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
-                                        .build()
-                                ).build()
-
-                            val songItems: List<MediaItem> = songs.map { it.toCarMediaItem(parentId) }
-
-                            listOf(shuffleItem) + songItems
+                                    shownSongList(parentId)
+                                }.orEmpty()
+                            listOf(shuffleItem(parentId)) + songs.map { it.toCarMediaItem(parentId) }
                         }
 
                         parentId.startsWith("${MusicService.PLAYLIST}/") -> {
                             val playlistId = parentId.removePrefix("${MusicService.PLAYLIST}/")
-
-                            if (playlistId == PlaylistEntity.LIKED_PLAYLIST_ID) {
-                                val songs: List<SongItem> = try {
-                                    val lmStart = System.currentTimeMillis()
-                                    val lmSongs = withTimeoutOrNull(10_000) {
-                                        YouTube.playlist("LM").completed().getOrNull()
-                                            ?.songs
-                                            ?: emptyList()
-                                    } ?: run {
-                                        LogBuffer.log("YouTube.playlist('LM') 타임아웃 (10초)")
-                                        emptyList()
-                                    }
-                                    LogBuffer.log("LIKED: playlist('LM').completed() → ${lmSongs.size}개, ${System.currentTimeMillis() - lmStart}ms")
-
-                                    val afterExplicit = lmSongs.filterExplicit(context.dataStore.get(HideExplicitKey, false))
-                                    val afterVideoSongs = afterExplicit.filterVideoSongs(context.dataStore.get(HideVideoSongsKey, false))
-                                    LogBuffer.log("LIKED: 필터 후 ${afterVideoSongs.size}개")
-
-                                    afterVideoSongs
-                                } catch (e: Exception) {
-                                    reportException(e)
-                                    LogBuffer.log("LIKED 가져오기 실패: ${e.message}")
-                                    emptyList()
-                                }
-
-                                // 동기화 1단계(서버 LM 을 무조건 liked=true 로 되살리던 코드)는 제거됨.
-                                // 화면 표시: 서버 LM 목록을 그대로 보여주되, 차에서 명시적으로 해제한 곡만 제외.
-                                //
-                                // 중요: 필터를 insert 보다 "먼저" 실행한다.
-                                // SongItem.toMediaMetadata() 는 liked 기본값이 false 라서,
-                                // insert 를 먼저 하면 새 곡이 전부 DB 에 liked=false 로 들어가고
-                                // 필터가 그걸 다 걸러내 버린다(재설치 후 DB 가 비면 좋아요 탭이 통째로 사라짐).
-                                // 그래서 "지금 DB 에 이미 liked=false 로 저장돼 있는 곡"만 제외하고,
-                                // 그 판단이 끝난 뒤에 insert 한다.
-                                val explicitlyUnliked = try {
-                                    songs.mapNotNull { songItem ->
-                                        val dbSong = try {
-                                            database.song(songItem.id).first()
-                                        } catch (e: Exception) {
-                                            null
-                                        }
-                                        // DB 에 곡이 존재하고 + liked 가 명시적으로 false 인 곡만 "해제됨" 으로 본다.
-                                        if (dbSong != null && dbSong.song.liked == false) songItem.id else null
-                                    }.toSet()
-                                } catch (e: Exception) {
-                                    LogBuffer.log("LIKED 해제곡 판별 실패: ${e.message}")
-                                    emptySet()
-                                }
-
-                                val filteredSongs = songs
-                                    .distinctBy { it.id }                 // 서버 LM 중복곡 화면 중복 방지
-                                    .filterNot { it.id in explicitlyUnliked }  // 차에서 해제한 곡만 제외
-                                LogBuffer.log("LIKED: 해제곡 ${explicitlyUnliked.size}개 제외 후 ${filteredSongs.size}개 (원본 ${songs.size}개)")
-
-                                // 표시 판단이 끝났으니 이제 새 곡을 DB 에 insert (없는 곡만).
-                                // 중요: LIKED 탭의 곡은 서버 LM 에 있는 = 좋아요된 곡이므로 liked=true 로 넣는다.
-                                // (toMediaMetadata() 는 liked 기본값이 false 라서, 그냥 insert 하면
-                                //  새 곡이 전부 false 로 저장되고 → 다음 진입 때 우리 필터가 그걸
-                                //  "해제곡"으로 오판해 다 걸러버린다. 그래서 명시적으로 true 로 저장.)
-                                // 기존에 DB 에 있던 곡은 절대 안 건드림(차에서 해제한 곡 보존).
-                                try {
-                                    songs.forEach { songItem ->
-                                        try {
-                                            val existing = database.song(songItem.id).first()
-                                            if (existing == null) {
-                                                val metadata = songItem.toMediaMetadata()
-                                                database.query {
-                                                    insert(metadata.copy(liked = true))
-                                                }
+                            val songs: List<Song> = when (playlistId) {
+                                PlaylistEntity.DOWNLOADED_PLAYLIST_ID -> {
+                                    val downloads = downloadUtil.downloads.value
+                                    database
+                                        .allSongs()
+                                        .flowOn(Dispatchers.IO)
+                                        .map { allSongs ->
+                                            allSongs.filter {
+                                                downloads[it.id]?.state == Download.STATE_COMPLETED
                                             }
-                                        } catch (e: Exception) {
-                                            LogBuffer.log("LIKED insert 실패: id=${songItem.id}, ${e.message}")
-                                        }
-                                    }
-                                } catch (e: Exception) {
-                                    LogBuffer.log("LIKED insert 전체 실패: ${e.message}")
+                                        }.map { filteredSongs ->
+                                            filteredSongs
+                                                .map { it to downloads[it.id] }
+                                                .sortedBy { it.second?.updateTimeMs ?: 0L }
+                                                .map { it.first }
+                                        }.first()
                                 }
-
-                                val shuffleItem: MediaItem = MediaItem.Builder()
-                                    .setMediaId("$parentId/${MusicService.SHUFFLE_ACTION}")
-                                    .setMediaMetadata(
-                                        MediaMetadata.Builder()
-                                            .setTitle(context.getString(R.string.shuffle))
-                                            .setArtworkUri(drawableUri(R.drawable.shuffle))
-                                            .setIsPlayable(true)
-                                            .setIsBrowsable(false)
-                                            .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
-                                            .build()
-                                    ).build()
-
-                                val songItems: List<MediaItem> = filteredSongs.map { it.toCarMediaItem(parentId) }
-
-                                listOf(shuffleItem) + songItems
-                            } else {
-                                val songs: List<Song> = when (playlistId) {
-                                    PlaylistEntity.DOWNLOADED_PLAYLIST_ID -> {
-                                        val downloads = downloadUtil.downloads.value
-                                        database
-                                            .allSongs()
-                                            .flowOn(Dispatchers.IO)
-                                            .map { allSongs ->
-                                                allSongs.filter {
-                                                    downloads[it.id]?.state == Download.STATE_COMPLETED
-                                                }
-                                            }.map { filteredSongs ->
-                                                filteredSongs
-                                                    .map { it to downloads[it.id] }
-                                                    .sortedBy { it.second?.updateTimeMs ?: 0L }
-                                                    .map { it.first }
-                                            }.first()
-                                    }
-                                    else -> database.playlistSongs(playlistId).map { list ->
-                                        list.map { it.song }
-                                    }.first()
-                                }
-
-                                val shuffleItem: MediaItem = MediaItem.Builder()
-                                    .setMediaId("$parentId/${MusicService.SHUFFLE_ACTION}")
-                                    .setMediaMetadata(
-                                        MediaMetadata.Builder()
-                                            .setTitle(context.getString(R.string.shuffle))
-                                            .setArtworkUri(drawableUri(R.drawable.shuffle))
-                                            .setIsPlayable(true)
-                                            .setIsBrowsable(false)
-                                            .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
-                                            .build()
-                                    ).build()
-
-                                listOf(shuffleItem) + songs.map { it.toMediaItem(parentId) }
-                            }
-                        }
-
-                        parentId.startsWith("${MusicService.YOUTUBE_PLAYLIST}/") -> {
-                            val playlistId = parentId.removePrefix("${MusicService.YOUTUBE_PLAYLIST}/")
-                            val songs: List<SongItem> = try {
-                                withTimeoutOrNull(10_000) {
-                                    YouTube.playlist(playlistId).getOrNull()?.songs
-                                        ?.take(100)
-                                        ?.filterExplicit(context.dataStore.get(HideExplicitKey, false))
-                                        ?.filterVideoSongs(context.dataStore.get(HideVideoSongsKey, false))
-                                        ?: emptyList()
-                                } ?: run {
-                                    LogBuffer.log("YouTube.playlist() 타임아웃 (10초)")
-                                    emptyList()
-                                }
-                            } catch (e: Exception) {
-                                reportException(e)
-                                emptyList()
+                                else -> database.playlistSongs(playlistId).map { list ->
+                                    list.map { it.song }
+                                }.first()
                             }
 
-                            val shuffleItem: MediaItem = MediaItem.Builder()
-                                .setMediaId("$parentId/${MusicService.SHUFFLE_ACTION}")
-                                .setMediaMetadata(
-                                    MediaMetadata.Builder()
-                                        .setTitle(context.getString(R.string.shuffle))
-                                        .setArtworkUri(drawableUri(R.drawable.shuffle))
-                                        .setIsPlayable(true)
-                                        .setIsBrowsable(false)
-                                        .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
-                                        .build()
-                                ).build()
-
-                            val songItems: List<MediaItem> = songs.map { it.toCarMediaItem(parentId) }
-
-                            listOf(shuffleItem) + songItems
+                            listOf(shuffleItem(parentId)) + songs.map { it.toMediaItem(parentId) }
                         }
 
                         parentId.startsWith("${MusicService.RECOMMENDED}/HOME_SECTION/") -> {
@@ -943,34 +664,16 @@ constructor(
                             val targetTitle = try { java.net.URLDecoder.decode(encoded, "UTF-8") } catch (e: Exception) { encoded }
                             LogBuffer.log("HOME_SECTION 열기: '$targetTitle'")
 
-                            // 홈 탭에서 캐싱해둔 섹션 우선 사용 (재호출 없이 즉시 열림)
-                            var sections = lastHomeSections
-                            if (sections.isEmpty()) {
-                                LogBuffer.log("HOME_SECTION: 캐시 비어있음, home 재호출")
-                                val fetched = mutableListOf<com.metrolist.innertube.pages.HomePage.Section>()
-                                var cont: String? = null
-                                for (page in 0 until 4) {
-                                    val result = withTimeoutOrNull(10_000) {
-                                        YouTube.home(cont).getOrNull()
-                                    } ?: break
-                                    fetched.addAll(result.sections)
-                                    cont = result.continuation
-                                    if (cont == null) break
+                            // 홈 탭에서 받아 둔 스냅샷 우선(재호출 없이 즉시 열림). 폴더 ID 가 섹션 제목 기준이라,
+                            // 그사이 홈이 갱신됐으면 차량이 들고 있는 예전 폴더는 직전 스냅샷에서 찾는다.
+                            val snapshots = listOfNotNull(homeFeed.peek(HOME_FEED_KEY)?.sections, homeFeed.peekPrevious(HOME_FEED_KEY)?.sections)
+                                .ifEmpty {
+                                    LogBuffer.log("HOME_SECTION: 캐시 비어있음, home 재호출")
+                                    listOfNotNull(homeSections())
                                 }
-                                sections = fetched
-                                lastHomeSections = fetched
-                                // 재생용 곡 캐시도 같이 채운다 (이게 없으면 폴더 안 곡 재생이 안 됨)
-                                if (lastRecommendedSongs.isEmpty()) {
-                                    lastRecommendedSongs = fetched
-                                        .flatMap { it.items }
-                                        .filterIsInstance<SongItem>()
-                                        .filterExplicit(context.dataStore.get(HideExplicitKey, false))
-                                        .filterVideoSongs(context.dataStore.get(HideVideoSongsKey, false))
-                                        .distinctBy { it.id }
-                                }
+                            val target = snapshots.firstNotNullOfOrNull { sections ->
+                                sections.firstOrNull { it.title == targetTitle }
                             }
-
-                            val target = sections.firstOrNull { it.title == targetTitle }
                             if (target == null) {
                                 LogBuffer.log("HOME_SECTION '$targetTitle' 못 찾음")
                                 emptyList()
@@ -985,7 +688,7 @@ constructor(
                                                     .setTitle(ytItem.title)
                                                     .setSubtitle(ytItem.artists.joinToString(", ") { it.name })
                                                     .setArtist(ytItem.artists.joinToString(", ") { it.name })
-                                                    .setArtworkUri(ytItem.thumbnail?.toUri()?.let { AlbumArtContentProvider.mapUri(it, size = 544) })
+                                                    .setArtworkUri(ytItem.thumbnail?.toUri()?.let { AlbumArtContentProvider.mapUri(it, size = browseArtSize) })
                                                     .setIsPlayable(true)
                                                     .setIsBrowsable(false)
                                                     .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
@@ -1000,7 +703,7 @@ constructor(
                                                         .setTitle(ytItem.title)
                                                         .setSubtitle(ytItem.author?.name)
                                                         .setArtist(ytItem.author?.name)
-                                                        .setArtworkUri(ytItem.thumbnail?.toUri()?.let { AlbumArtContentProvider.mapUri(it, size = 544) })
+                                                        .setArtworkUri(ytItem.thumbnail?.toUri()?.let { AlbumArtContentProvider.mapUri(it, size = browseArtSize) })
                                                         .setIsPlayable(false)
                                                         .setIsBrowsable(true)
                                                         .setMediaType(MediaMetadata.MEDIA_TYPE_PLAYLIST)
@@ -1013,7 +716,7 @@ constructor(
                                                     .setTitle(ytItem.title)
                                                     .setSubtitle(ytItem.artists?.joinToString(", ") { it.name })
                                                     .setArtist(ytItem.artists?.joinToString(", ") { it.name })
-                                                    .setArtworkUri(ytItem.thumbnail?.toUri()?.let { AlbumArtContentProvider.mapUri(it, size = 544) })
+                                                    .setArtworkUri(ytItem.thumbnail?.toUri()?.let { AlbumArtContentProvider.mapUri(it, size = browseArtSize) })
                                                     .setIsPlayable(false)
                                                     .setIsBrowsable(true)
                                                     .setMediaType(MediaMetadata.MEDIA_TYPE_ALBUM)
@@ -1026,7 +729,7 @@ constructor(
                                                     .setTitle(ytItem.title)
                                                     .setSubtitle("Artist")
                                                     .setArtist("Artist")
-                                                    .setArtworkUri(ytItem.thumbnail?.toUri()?.let { AlbumArtContentProvider.mapUri(it, size = 544) })
+                                                    .setArtworkUri(ytItem.thumbnail?.toUri()?.let { AlbumArtContentProvider.mapUri(it, size = browseArtSize) })
                                                     .setIsPlayable(false)
                                                     .setIsBrowsable(true)
                                                     .setMediaType(MediaMetadata.MEDIA_TYPE_ARTIST)
@@ -1043,39 +746,9 @@ constructor(
 
                         parentId.startsWith("${MusicService.RECOMMENDED}/") -> {
                             try {
-                                val allSections = mutableListOf<com.metrolist.innertube.pages.HomePage.Section>()
-                                var continuation: String? = null
-                                val maxPages = 4
-
-                                for (page in 0 until maxPages) {
-                                    val result = YouTube.home(continuation)
-                                        .onFailure { reportException(it) }
-                                        .getOrNull() ?: break
-                                    allSections.addAll(result.sections)
-                                    continuation = result.continuation
-                                    if (continuation == null) break
-                                }
-
-                                val songs = allSections
-                                    .flatMap { it.items }
-                                    .filterIsInstance<SongItem>()
-                                    .filterExplicit(context.dataStore.get(HideExplicitKey, false))
-                                    .filterVideoSongs(context.dataStore.get(HideVideoSongsKey, false))
-                                    .distinctBy { it.id }
-
-                                val shuffleItem: MediaItem = MediaItem.Builder()
-                                    .setMediaId("${MusicService.RECOMMENDED}/${MusicService.SHUFFLE_ACTION}")
-                                    .setMediaMetadata(
-                                        MediaMetadata.Builder()
-                                            .setTitle(context.getString(R.string.shuffle))
-                                            .setArtworkUri(drawableUri(R.drawable.shuffle))
-                                            .setIsPlayable(true)
-                                            .setIsBrowsable(false)
-                                            .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
-                                            .build()
-                                    ).build()
-
-                                listOf(shuffleItem) + songs.map { it.toCarMediaItem(MusicService.RECOMMENDED) }
+                                val songs = recommendedSongs(homeSections())
+                                listOf(shuffleItem(MusicService.RECOMMENDED)) +
+                                    songs.map { it.toCarMediaItem(MusicService.RECOMMENDED) }
                             } catch (e: Exception) {
                                 reportException(e)
                                 emptyList()
@@ -1247,7 +920,7 @@ constructor(
                                     .setTitle(itemTitle)
                                     .setSubtitle(itemSubtitle)
                                     .setArtist(itemSubtitle)
-                                    .setArtworkUri(itemThumbnail?.toUri()?.let { AlbumArtContentProvider.mapUri(it, size = 544) })
+                                    .setArtworkUri(itemThumbnail?.toUri()?.let { AlbumArtContentProvider.mapUri(it, size = browseArtSize) })
                                     .setIsPlayable(isPlayable)
                                     .setIsBrowsable(isBrowsable)
                                     .setMediaType(mediaType)
@@ -1286,382 +959,542 @@ constructor(
         startPositionMs: Long,
     ): ListenableFuture<MediaItemsWithStartPosition> =
         scope.future(Dispatchers.IO) {
-            val defaultResult = MediaItemsWithStartPosition(emptyList<MediaItem>(), startIndex, startPositionMs)
             LogBuffer.log("onSetMediaItems called: mediaId=${mediaItems.firstOrNull()?.mediaId}, count=${mediaItems.size}")
-            val voiceQuery = mediaItems.firstOrNull()?.requestMetadata?.searchQuery
+            // 새 재생 요청은 모두 이전의 대기 중인 선택과 목록 붙이기를 무효화한다
+            val generation = playRequestGeneration.incrementAndGet()
+            val result = resolveSetMediaItems(mediaItems, startPositionMs, generation)
+            val latest = playRequestGeneration.get()
+            // 세대 확인과 '빈 결과 = 실패' 처리를 반환 지점 한 곳에 모은다. 늦게 끝난 이전 선택(목록 대기 중이던 탭)이
+            // 더 최근 선택을 덮거나, 실패·타임아웃이 빈 큐로 지금 재생을 지우지 않게.
+            if (!BrowseQueue.isApplicable(generation, latest, result?.mediaItems?.size ?: 0)) {
+                val why = if (generation != latest) "더 최근 선택이 있음" else "곡 목록 없음"
+                LogBuffer.log("차량 곡 선택 적용 안 함($why): ${mediaItems.firstOrNull()?.mediaId}")
+                // 차량(legacy) 경로는 실패한 future 를 무시하고 플레이어를 건드리지 않는다. 빈 목록을 돌려주면 지금 재생이 지워진다.
+                throw IllegalStateException("곡 선택 적용 안 함: $why")
+            }
+            // 차량이 큐를 통째로 바꾼다: Media3 가 이 결과를 넣기 전에(메인에서) 예전 큐(라디오 등)의 이어 받기를 끊는다.
+            // 그러지 않으면 누른 곡 하나짜리 큐가 곧바로 예전 큐의 다음 페이지(/next)를 불러 붙인다.
+            withContext(Dispatchers.Main) { service.detachQueueSource() }
+            checkNotNull(result)
+        }
 
-            val path = if (!voiceQuery.isNullOrBlank()) {
-                listOf(MusicService.SEARCH, voiceQuery, "")
-            } else {
-                mediaItems.firstOrNull()?.mediaId?.split("/")
-            } ?: return@future defaultResult
+    /** 차량에서 고른 항목으로 큐를 만든다. 만들 수 없으면(경로 오류·목록 없음·실패) null. */
+    private suspend fun resolveSetMediaItems(
+        mediaItems: List<MediaItem>,
+        startPositionMs: Long,
+        generation: Long,
+    ): MediaItemsWithStartPosition? {
+        val voiceQuery = mediaItems.firstOrNull()?.requestMetadata?.searchQuery
 
-            when (path.firstOrNull()) {
-                MusicService.SONG -> {
-                    val songId = path.getOrNull(1) ?: return@future defaultResult
-                    try {
-                        val ytSongs: List<SongItem> = YouTube.library("FEmusic_liked_videos").completed().getOrNull()
-                            ?.items?.filterIsInstance<SongItem>()
-                            ?: emptyList()
+        val path = if (!voiceQuery.isNullOrBlank()) {
+            listOf(MusicService.SEARCH, voiceQuery, "")
+        } else {
+            mediaItems.firstOrNull()?.mediaId?.split("/")
+        } ?: return null
 
-                        if (songId == MusicService.SHUFFLE_ACTION) {
-                            MediaItemsWithStartPosition(
-                                ytSongs.shuffled().map { it.toMediaItem() },
-                                0,
-                                C.TIME_UNSET
-                            )
-                        } else {
-                            MediaItemsWithStartPosition(
-                                ytSongs.map { it.toMediaItem() },
-                                ytSongs.indexOfFirst { it.id == songId }.takeIf { idx -> idx != -1 } ?: 0,
-                                startPositionMs
-                            )
-                        }
-                    } catch (e: Exception) {
-                        reportException(e)
-                        defaultResult
-                    }
+        val tappedMediaId = mediaItems.firstOrNull()?.mediaId.orEmpty()
+
+        return when (path.firstOrNull()) {
+            MusicService.SONG,
+            MusicService.ARTIST,
+            MusicService.ALBUM,
+            MusicService.YOUTUBE_PLAYLIST,
+            -> playFromSongList(tappedMediaId, startPositionMs, generation)
+
+            MusicService.PLAYLIST -> {
+                val songId = path.getOrNull(2) ?: return null
+                val playlistId = path.getOrNull(1) ?: return null
+
+                if (playlistId == PlaylistEntity.LIKED_PLAYLIST_ID) {
+                    return playFromSongList(tappedMediaId, startPositionMs, generation)
                 }
 
-                MusicService.ARTIST -> {
-                    val songId = path.getOrNull(2) ?: return@future defaultResult
-                    val artistId = path.getOrNull(1) ?: return@future defaultResult
-                    try {
-                        LogBuffer.log("재생용 ARTIST 곡 가져오기 시작: artistId=$artistId")
-                        val artistPage = YouTube.artist(artistId).getOrNull()
-                        val firstPageSongs = artistPage?.sections
-                            ?.flatMap { it.items }
-                            ?.filterIsInstance<SongItem>()
-                            ?: emptyList()
-
-                        val songsSectionEndpoint = artistPage?.sections
-                            ?.firstOrNull { section ->
-                                section.items.any { it is SongItem } && section.moreEndpoint != null
-                            }
-                            ?.moreEndpoint
-
-                        val moreSongs = mutableListOf<SongItem>()
-                        if (songsSectionEndpoint != null) {
-                            try {
-                                val firstMorePage = YouTube.artistItems(songsSectionEndpoint).getOrNull()
-                                firstMorePage?.items?.filterIsInstance<SongItem>()?.let { moreSongs.addAll(it) }
-
-                                var continuation = firstMorePage?.continuation
-                                var pageCount = 0
-                                val maxContinuationPages = 2
-                                while (continuation != null && pageCount < maxContinuationPages) {
-                                    val contPage = YouTube.artistItemsContinuation(continuation).getOrNull()
-                                    if (contPage == null) break
-                                    contPage.items.filterIsInstance<SongItem>().let { moreSongs.addAll(it) }
-                                    continuation = contPage.continuation
-                                    pageCount++
+                val songs: List<Song> = when (playlistId) {
+                    PlaylistEntity.DOWNLOADED_PLAYLIST_ID -> {
+                        val downloads = downloadUtil.downloads.value
+                        database
+                            .allSongs()
+                            .flowOn(Dispatchers.IO)
+                            .map { allSongs ->
+                                allSongs.filter {
+                                    downloads[it.id]?.state == Download.STATE_COMPLETED
                                 }
-                            } catch (e: Exception) {
-                                LogBuffer.log("재생용 artistItems 호출 실패: ${e.message}")
-                                reportException(e)
-                            }
-                        }
-
-                        val ytSongs: List<SongItem> = (firstPageSongs + moreSongs).distinctBy { it.id }
-                        LogBuffer.log("재생용 ARTIST 최종 곡 수=${ytSongs.size}")
-
-                        if (songId == MusicService.SHUFFLE_ACTION) {
-                            MediaItemsWithStartPosition(
-                                ytSongs.shuffled().map { it.toMediaItem() },
-                                0,
-                                C.TIME_UNSET
-                            )
-                        } else {
-                            MediaItemsWithStartPosition(
-                                ytSongs.map { it.toMediaItem() },
-                                ytSongs.indexOfFirst { it.id == songId }.takeIf { idx -> idx != -1 } ?: 0,
-                                startPositionMs
-                            )
-                        }
-                    } catch (e: Exception) {
-                        reportException(e)
-                        defaultResult
+                            }.map { filteredSongs ->
+                                filteredSongs
+                                    .map { it to downloads[it.id] }
+                                    .sortedBy { it.second?.updateTimeMs ?: 0L }
+                                    .map { it.first }
+                            }.first()
                     }
+                    else -> database.playlistSongs(playlistId).map { list ->
+                        list.map { it.song }
+                    }.first()
                 }
 
-                MusicService.ALBUM -> {
-                    val songId = path.getOrNull(2) ?: return@future defaultResult
-                    val albumId = path.getOrNull(1) ?: return@future defaultResult
-                    try {
-                        val ytSongs: List<SongItem> = YouTube.album(albumId).getOrNull()?.songs
-                            ?: emptyList()
-
-                        if (songId == MusicService.SHUFFLE_ACTION) {
-                            MediaItemsWithStartPosition(
-                                ytSongs.shuffled().map { it.toMediaItem() },
-                                0,
-                                C.TIME_UNSET
-                            )
-                        } else {
-                            MediaItemsWithStartPosition(
-                                ytSongs.map { it.toMediaItem() },
-                                ytSongs.indexOfFirst { it.id == songId }.takeIf { idx -> idx != -1 } ?: 0,
-                                startPositionMs
-                            )
-                        }
-                    } catch (e: Exception) {
-                        reportException(e)
-                        defaultResult
-                    }
-                }
-
-                MusicService.PLAYLIST -> {
-                    val songId = path.getOrNull(2) ?: return@future defaultResult
-                    val playlistId = path.getOrNull(1) ?: return@future defaultResult
-
-                    if (playlistId == PlaylistEntity.LIKED_PLAYLIST_ID) {
-                        return@future try {
-                            val rawSongs: List<SongItem> = YouTube.playlist("LM").completed().getOrNull()
-                                ?.songs
-                                ?: emptyList()
-
-                            // 화면 표시 목록과 동일한 필터를 재생 큐에도 적용해야
-                            // "목록엔 없는데 재생되는 곡"(차에서 해제한 곡)이 안 끼어든다.
-                            val unlikedIds = try {
-                                rawSongs.mapNotNull { songItem ->
-                                    val dbSong = try {
-                                        database.song(songItem.id).first()
-                                    } catch (e: Exception) {
-                                        null
-                                    }
-                                    if (dbSong != null && dbSong.song.liked == false) songItem.id else null
-                                }.toSet()
-                            } catch (e: Exception) {
-                                emptySet()
-                            }
-
-                            val ytSongs: List<SongItem> = rawSongs
-                                .distinctBy { it.id }
-                                .filterNot { it.id in unlikedIds }
-
-                            LogBuffer.log("LIKED playback: 원본=${rawSongs.size}, 필터후=${ytSongs.size}, songId=$songId, firstTitle=${ytSongs.firstOrNull()?.title}")
-                            // 진단: 클릭한 곡이 로컬 DB에 있는지, liked 값이 뭔지 확인
-                            try {
-                                val targetSongId = if (songId == MusicService.SHUFFLE_ACTION) {
-                                    ytSongs.firstOrNull()?.id
-                                } else {
-                                    songId
-                                }
-                                if (targetSongId != null) {
-                                    val dbSong = database.song(targetSongId).first()
-                                    if (dbSong == null) {
-                                        LogBuffer.log("LIKED 진단: targetId=$targetSongId, DB에 없음")
-                                    } else {
-                                        LogBuffer.log("LIKED 진단: targetId=$targetSongId, DB에 있음, liked=${dbSong.song.liked}, title=${dbSong.song.title}")
-                                    }
-                                } else {
-                                    LogBuffer.log("LIKED 진단: targetSongId가 null")
-                                }
-                            } catch (e: Exception) {
-                                LogBuffer.log("LIKED 진단 실패: ${e.message}")
-                            }
-
-
-                            if (songId == MusicService.SHUFFLE_ACTION) {
-                                MediaItemsWithStartPosition(
-                                    ytSongs.shuffled().map { it.toMediaItem() },
-                                    0,
-                                    C.TIME_UNSET
-                                )
-                            } else {
-                                MediaItemsWithStartPosition(
-                                    ytSongs.map { it.toMediaItem() },
-                                    ytSongs.indexOfFirst { it.id == songId }.takeIf { idx -> idx != -1 } ?: 0,
-                                    startPositionMs
-                                )
-                            }
-                        } catch (e: Exception) {
-                            reportException(e)
-                            defaultResult
-                        }
-                    }
-
-                    val songs: List<Song> = when (playlistId) {
-                        PlaylistEntity.DOWNLOADED_PLAYLIST_ID -> {
-                            val downloads = downloadUtil.downloads.value
-                            database
-                                .allSongs()
-                                .flowOn(Dispatchers.IO)
-                                .map { allSongs ->
-                                    allSongs.filter {
-                                        downloads[it.id]?.state == Download.STATE_COMPLETED
-                                    }
-                                }.map { filteredSongs ->
-                                    filteredSongs
-                                        .map { it to downloads[it.id] }
-                                        .sortedBy { it.second?.updateTimeMs ?: 0L }
-                                        .map { it.first }
-                                }.first()
-                        }
-                        else -> database.playlistSongs(playlistId).map { list ->
-                            list.map { it.song }
-                        }.first()
-                    }
-
-                    if (songId == MusicService.SHUFFLE_ACTION) {
-                        MediaItemsWithStartPosition(
-                            songs.shuffled().map { it.toMediaItem() },
-                            0,
-                            C.TIME_UNSET
-                        )
-                    } else {
-                        MediaItemsWithStartPosition(
-                            songs.map { it.toMediaItem() },
-                            songs.indexOfFirst { it.id == songId }.takeIf { idx -> idx != -1 } ?: 0,
-                            startPositionMs
-                        )
-                    }
-                }
-
-                MusicService.YOUTUBE_PLAYLIST -> {
-                    val songId = path.getOrNull(2) ?: return@future defaultResult
-                    val playlistId = path.getOrNull(1) ?: return@future defaultResult
-
-                    val songs: List<MediaItem> = try {
-                        YouTube.playlist(playlistId).getOrNull()?.songs?.map {
-                            it.toMediaItem()
-                        } ?: emptyList()
-                    } catch (e: Exception) {
-                        reportException(e)
-                        return@future defaultResult
-                    }
-
-                    if (songId == MusicService.SHUFFLE_ACTION) {
-                        MediaItemsWithStartPosition(
-                            songs.shuffled(),
-                            0,
-                            C.TIME_UNSET
-                        )
-                    } else {
-                        MediaItemsWithStartPosition(
-                            songs,
-                            songs.indexOfFirst { it.mediaId.endsWith(songId) }.takeIf { idx -> idx != -1 } ?: 0,
-                            C.TIME_UNSET
-                        )
-                    }
-                }
-
-                MusicService.RECOMMENDED -> {
-                    val songId = path.getOrNull(1) ?: return@future defaultResult
-                    val ytSongs = lastRecommendedSongs
-                    if (ytSongs.isEmpty()) return@future defaultResult
-
-                    if (songId == MusicService.SHUFFLE_ACTION) {
-                        MediaItemsWithStartPosition(
-                            ytSongs.shuffled().map { it.toMediaItem() },
-                            0,
-                            C.TIME_UNSET
-                        )
-                    } else {
-                        MediaItemsWithStartPosition(
-                            ytSongs.map { it.toMediaItem() },
-                            ytSongs.indexOfFirst { it.id == songId }.takeIf { idx -> idx != -1 } ?: 0,
-                            C.TIME_UNSET
-                        )
-                    }
-                }
-
-                MusicService.SEARCH -> {
-                    // mediaId = "search/검색어/곡id" 인데, 검색어에 '/'나 공백이 섞이면
-                    // split 결과가 밀려서 path[2]가 곡 id가 아니게 된다.
-                    // 곡 id는 항상 맨 마지막 조각이므로 last()로 가져온다.
-                    val songId = path.lastOrNull()?.takeIf { it.isNotBlank() } ?: return@future defaultResult
-                    // 검색어는 search/ 와 마지막 곡id 를 뺀 가운데 전부 (원래 '/'가 있었으면 복원)
-                    val searchQuery = if (path.size > 2) {
-                        path.subList(1, path.size - 1).joinToString("/")
-                    } else {
-                        path.getOrNull(1) ?: return@future defaultResult
-                    }
-
-                    val cachedSongs = lastSearchSongs
-                    if (cachedSongs.isNotEmpty()) {
-                        val tIdx = cachedSongs.indexOfFirst { it.id == songId }
-                        return@future MediaItemsWithStartPosition(
-                            cachedSongs.map { it.toMediaItem() },
-                            if (tIdx >= 0) tIdx else 0,
-                            C.TIME_UNSET
-                        )
-                    }
-
-                    val searchResults = mutableListOf<Song>()
-
-                    val localSongs = database.allSongs().first().filter { song ->
-                        song.song.title.contains(searchQuery, ignoreCase = true) ||
-                                song.artists.any { it.name.contains(searchQuery, ignoreCase = true) } ||
-                                song.album?.title?.contains(searchQuery, ignoreCase = true) == true
-                    }
-
-                    val artistSongs = database.searchArtists(searchQuery).first().flatMap { artist ->
-                        database.artistSongsByCreateDateAsc(artist.id).first()
-                    }
-
-                    val albumSongs = database.searchAlbums(searchQuery).first().flatMap { album ->
-                        database.albumSongs(album.id).first()
-                    }
-
-                    val playlistSongs = database.searchPlaylists(searchQuery).first().flatMap { playlist ->
-                        database.playlistSongs(playlist.id).first().map { it.song }
-                    }
-
-                    val allLocalSongs = (localSongs + artistSongs + albumSongs + playlistSongs)
-                        .distinctBy { it.id }
-
-                    searchResults.addAll(allLocalSongs)
-
-                    try {
-                        val onlineResults = YouTube.search(searchQuery, YouTube.SearchFilter.FILTER_SONG)
-                            .getOrNull()
-                            ?.items
-                            ?.filterIsInstance<SongItem>()
-                            ?.filterExplicit(context.dataStore.get(HideExplicitKey, false))
-                            ?.filterVideoSongs(context.dataStore.get(HideVideoSongsKey, false))
-                            ?.filter { onlineSong ->
-                                !allLocalSongs.any { localSong ->
-                                    localSong.id == onlineSong.id ||
-                                            (localSong.song.title.equals(onlineSong.title, ignoreCase = true) &&
-                                                    localSong.artists.any { artist ->
-                                                        onlineSong.artists.any {
-                                                            it.name.equals(artist.name, ignoreCase = true)
-                                                        }
-                                                    })
-                                }
-                            } ?: emptyList()
-
-                        onlineResults.forEachIndexed { idx, songItem ->
-                            LogBuffer.log("SEARCH 결과[$idx]: id=${songItem.id}, title=${songItem.title}")
-                            try {
-                                database.query { insert(songItem.toMediaMetadata()) }
-                                database.song(songItem.id).first()?.let { newSong ->
-                                    searchResults.add(newSong)
-                                }
-                            } catch (e: Exception) {
-                            }
-                        }
-                    } catch (e: Exception) {
-                        reportException(e)
-                    }
-
-                    if (searchResults.isEmpty()) {
-                        return@future defaultResult
-                    }
-
-                    val targetIndex = searchResults.indexOfFirst { it.id == songId }
-
+                if (songId == MusicService.SHUFFLE_ACTION) {
                     MediaItemsWithStartPosition(
-                        searchResults.map { it.toMediaItem() },
-                        if (targetIndex >= 0) targetIndex else 0,
+                        songs.shuffled().map { it.toMediaItem() },
+                        0,
+                        C.TIME_UNSET
+                    )
+                } else {
+                    MediaItemsWithStartPosition(
+                        songs.map { it.toMediaItem() },
+                        songs.indexOfFirst { it.id == songId }.takeIf { idx -> idx != -1 } ?: 0,
+                        startPositionMs
+                    )
+                }
+            }
+
+            MusicService.RECOMMENDED -> {
+                val songId = path.getOrNull(1) ?: return null
+                val start = SystemClock.elapsedRealtime()
+                // 홈이 그사이 갱신됐으면 차량이 보고 있던 곡은 직전 스냅샷에 있다.
+                val current = recommendedSongs(homeFeed.peek(HOME_FEED_KEY)?.sections)
+                val previous = recommendedSongs(homeFeed.peekPrevious(HOME_FEED_KEY)?.sections)
+                if (songId == MusicService.SHUFFLE_ACTION) {
+                    // 목록이 없으면 null(실패) — 빈 큐로 지금 재생을 지우지 않는다
+                    val list = current.ifEmpty { previous }.ifEmpty { return null }
+                    return MediaItemsWithStartPosition(list.shuffled().map { it.toMediaItem() }, 0, C.TIME_UNSET)
+                }
+                listOf(current, previous).firstNotNullOfOrNull { queueFrom(it, songId, C.TIME_UNSET) }
+                    ?.let { return it }
+                // 스냅샷에 없음(프로세스 재시작 직후 홈 로드 전, 두 번 갱신, 숨김 필터로 빠진 곡): DB 의 누른 곡 하나로 시작한다.
+                // 엉뚱한 첫 곡을 틀거나 큐를 비우지 않는다(요청 없음).
+                val tapped = runCatching { database.getSongById(songId) }.getOrNull()
+                if (tapped == null) {
+                    LogBuffer.log("홈 곡 $songId 를 스냅샷·DB 에서 못 찾음")
+                    return null
+                }
+                logTapToQueue("누른 곡 먼저", MusicService.RECOMMENDED, start, 1)
+                MediaItemsWithStartPosition(listOf(tapped.toMediaItem()), 0, C.TIME_UNSET)
+            }
+
+            MusicService.SEARCH -> {
+                // mediaId = "search/검색어/곡id" 인데, 검색어에 '/'나 공백이 섞이면
+                // split 결과가 밀려서 path[2]가 곡 id가 아니게 된다.
+                // 곡 id는 항상 맨 마지막 조각이므로 last()로 가져온다.
+                val songId = path.lastOrNull()?.takeIf { it.isNotBlank() } ?: return null
+                // 검색어는 search/ 와 마지막 곡id 를 뺀 가운데 전부 (원래 '/'가 있었으면 복원)
+                val searchQuery = if (path.size > 2) {
+                    path.subList(1, path.size - 1).joinToString("/")
+                } else {
+                    path.getOrNull(1) ?: return null
+                }
+
+                val cachedSongs = lastSearchSongs
+                if (cachedSongs.isNotEmpty()) {
+                    val tIdx = cachedSongs.indexOfFirst { it.id == songId }
+                    return MediaItemsWithStartPosition(
+                        cachedSongs.map { it.toMediaItem() },
+                        if (tIdx >= 0) tIdx else 0,
                         C.TIME_UNSET
                     )
                 }
 
-                else -> defaultResult
+                val searchResults = mutableListOf<Song>()
+
+                val localSongs = database.allSongs().first().filter { song ->
+                    song.song.title.contains(searchQuery, ignoreCase = true) ||
+                            song.artists.any { it.name.contains(searchQuery, ignoreCase = true) } ||
+                            song.album?.title?.contains(searchQuery, ignoreCase = true) == true
+                }
+
+                val artistSongs = database.searchArtists(searchQuery).first().flatMap { artist ->
+                    database.artistSongsByCreateDateAsc(artist.id).first()
+                }
+
+                val albumSongs = database.searchAlbums(searchQuery).first().flatMap { album ->
+                    database.albumSongs(album.id).first()
+                }
+
+                val playlistSongs = database.searchPlaylists(searchQuery).first().flatMap { playlist ->
+                    database.playlistSongs(playlist.id).first().map { it.song }
+                }
+
+                val allLocalSongs = (localSongs + artistSongs + albumSongs + playlistSongs)
+                    .distinctBy { it.id }
+
+                searchResults.addAll(allLocalSongs)
+
+                try {
+                    val onlineResults = YouTube.search(searchQuery, YouTube.SearchFilter.FILTER_SONG)
+                        .getOrNull()
+                        ?.items
+                        ?.filterIsInstance<SongItem>()
+                        ?.filterExplicit(context.dataStore.get(HideExplicitKey, false))
+                        ?.filterVideoSongs(context.dataStore.get(HideVideoSongsKey, false))
+                        ?.filter { onlineSong ->
+                            !allLocalSongs.any { localSong ->
+                                localSong.id == onlineSong.id ||
+                                        (localSong.song.title.equals(onlineSong.title, ignoreCase = true) &&
+                                                localSong.artists.any { artist ->
+                                                    onlineSong.artists.any {
+                                                        it.name.equals(artist.name, ignoreCase = true)
+                                                    }
+                                                })
+                            }
+                        } ?: emptyList()
+
+                    onlineResults.forEachIndexed { idx, songItem ->
+                        LogBuffer.log("SEARCH 결과[$idx]: id=${songItem.id}, title=${songItem.title}")
+                        try {
+                            database.query { insert(songItem.toMediaMetadata()) }
+                            database.song(songItem.id).first()?.let { newSong ->
+                                searchResults.add(newSong)
+                            }
+                        } catch (e: Exception) {
+                        }
+                    }
+                } catch (e: Exception) {
+                    reportException(e)
+                }
+
+                if (searchResults.isEmpty()) {
+                    return null
+                }
+
+                val targetIndex = searchResults.indexOfFirst { it.id == songId }
+
+                MediaItemsWithStartPosition(
+                    searchResults.map { it.toMediaItem() },
+                    if (targetIndex >= 0) targetIndex else 0,
+                    C.TIME_UNSET
+                )
+            }
+
+            else -> null
+        }
+    }
+
+    private fun shuffleItem(parentId: String): MediaItem =
+        MediaItem.Builder()
+            .setMediaId("$parentId/${MusicService.SHUFFLE_ACTION}")
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(context.getString(R.string.shuffle))
+                    .setArtworkUri(drawableUri(R.drawable.shuffle))
+                    .setIsPlayable(true)
+                    .setIsBrowsable(false)
+                    .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
+                    .build()
+            ).build()
+
+    /**
+     * 차량 목록 화면용 곡 목록. 차량은 뒤로 가기만 해도 상위 목록을 다시 요청하므로 짧게 캐시하고,
+     * 같은 목록을 동시에 요청하면(화면 + 곡 선택) 한 번만 받는다.
+     */
+    private suspend fun shownSongList(parentId: String): List<SongItem>? {
+        val age = shownSongLists.ageMs(parentId)
+        val songs = shownSongLists.get(parentId, BROWSE_LIST_MAX_AGE_MS, ioScope) { loadSongList(parentId) }
+        if (age != null && age < BROWSE_LIST_MAX_AGE_MS) LogBuffer.log("목록 캐시 사용: $parentId (${age / 1000}초 전, ${songs?.size ?: 0}곡)")
+        return songs
+    }
+
+    /** parentId 에 해당하는 곡 목록을 YouTube 에서 받는다(화면과 큐가 같도록 필터까지). 실패·빈 목록이면 null. */
+    private suspend fun loadSongList(parentId: String): List<SongItem>? {
+        val start = SystemClock.elapsedRealtime()
+        val songs =
+            try {
+                when {
+                    parentId == MusicService.SONG -> loadLibrarySongs()
+                    parentId == LIKED_PARENT_ID -> loadLikedSongs()
+                    parentId.startsWith("${MusicService.ARTIST}/") ->
+                        loadArtistSongs(parentId.removePrefix("${MusicService.ARTIST}/"))
+                    parentId.startsWith("${MusicService.ALBUM}/") ->
+                        withTimeoutOrNull(LIST_REQUEST_TIMEOUT_MS) {
+                            YouTube.album(parentId.removePrefix("${MusicService.ALBUM}/")).getOrNull()?.songs
+                        }
+                    parentId.startsWith("${MusicService.YOUTUBE_PLAYLIST}/") ->
+                        withTimeoutOrNull(LIST_REQUEST_TIMEOUT_MS) {
+                            YouTube.playlist(parentId.removePrefix("${MusicService.YOUTUBE_PLAYLIST}/")).getOrNull()
+                                ?.songs
+                                ?.take(100)
+                        }
+                    else -> null
+                }
+            } catch (e: Exception) {
+                reportException(e)
+                LogBuffer.log("목록 받기 실패: $parentId, ${e.message}")
+                null
+            }
+        val filtered =
+            songs
+                ?.filterExplicit(context.dataStore.get(HideExplicitKey, false))
+                ?.filterVideoSongs(context.dataStore.get(HideVideoSongsKey, false))
+                ?.distinctBy { it.id }
+        LogBuffer.log("목록 받기: $parentId, ${SystemClock.elapsedRealtime() - start}ms, ${filtered?.size ?: -1}곡")
+        return filtered?.takeIf { it.isNotEmpty() }
+    }
+
+    private suspend fun loadLibrarySongs(): List<SongItem>? =
+        withTimeoutOrNull(LIST_REQUEST_TIMEOUT_MS) {
+            YouTube.library("FEmusic_liked_videos").completed().getOrNull()
+                ?.items
+                ?.filterIsInstance<SongItem>()
+        }
+
+    /**
+     * 좋아요 목록. 화면 표시: 서버 LM 목록을 그대로 보여주되, 차에서 명시적으로 해제한 곡(DB 에 liked=false)만 제외.
+     *
+     * 중요: 해제곡 판단을 insert 보다 "먼저" 한다. SongItem.toMediaMetadata() 는 liked 기본값이 false 라서,
+     * insert 를 먼저 하면 새 곡이 전부 liked=false 로 들어가고 필터가 그걸 다 걸러낸다(재설치 후 DB 가 비면
+     * 좋아요 탭이 통째로 사라짐). 그래서 없는 곡만 liked=true 로 넣고, 기존 곡은 건드리지 않는다(차에서 해제한 곡 보존).
+     * DB 조회·저장은 곡마다가 아니라 한 번에 한다(예전엔 곡마다 트랜잭션 조회를 두 번씩).
+     */
+    private suspend fun loadLikedSongs(): List<SongItem>? {
+        val start = SystemClock.elapsedRealtime()
+        val firstPage =
+            withTimeoutOrNull(LIST_REQUEST_TIMEOUT_MS) {
+                YouTube.playlist("LM").getOrNull()
+            } ?: run {
+                LogBuffer.log("YouTube.playlist('LM') 실패 또는 타임아웃")
+                return null
+            }
+        // 연속 페이지는 요청마다 시간 제한을 두고, 전체 상한에 걸려도 받은 페이지는 버리지 않는다(예전엔 전체 10초가
+        // 지나면 받은 것까지 모두 버려 좋아요가 많으면 매번 실패했다).
+        var budgetHit = false
+        val lmSongs =
+            collectPages(
+                firstItems = firstPage.songs,
+                firstContinuation = firstPage.songsContinuation,
+                maxRequests = LIKED_MAX_CONTINUATIONS,
+                budgetExceeded = {
+                    (SystemClock.elapsedRealtime() - start > LIKED_LOAD_BUDGET_MS).also { if (it) budgetHit = true }
+                },
+            ) { continuation ->
+                withTimeoutOrNull(LIST_REQUEST_TIMEOUT_MS) { YouTube.playlistContinuation(continuation).getOrNull() }
+                    ?.let { it.songs to it.continuation }
+            }
+        if (budgetHit) LogBuffer.log("LIKED: 시간 상한, ${lmSongs.size}곡까지만")
+        val songs =
+            lmSongs
+                .filterExplicit(context.dataStore.get(HideExplicitKey, false))
+                .filterVideoSongs(context.dataStore.get(HideVideoSongsKey, false))
+                .distinctBy { it.id }
+        val existing =
+            try {
+                songs.map { it.id }.chunked(SQLITE_MAX_IN_ARGS).flatMap { ids -> database.getSongsByIds(ids) }
+            } catch (e: Exception) {
+                LogBuffer.log("LIKED DB 조회 실패: ${e.message}")
+                emptyList()
+            }
+        val existingIds = existing.mapTo(HashSet()) { it.id }
+        val unlikedIds = existing.filter { !it.song.liked }.mapTo(HashSet()) { it.id }
+        val missing = songs.filter { it.id !in existingIds }
+        if (missing.isNotEmpty()) {
+            database.transaction {
+                missing.forEach { songItem -> insert(songItem.toMediaMetadata().copy(liked = true)) }
             }
         }
+        LogBuffer.log("LIKED: 서버 ${lmSongs.size}곡, 해제곡 ${unlikedIds.size}개 제외, 새로 저장 ${missing.size}곡")
+        return songs.filterNot { it.id in unlikedIds }
+    }
+
+    private suspend fun loadArtistSongs(artistId: String): List<SongItem>? {
+        val artistPage =
+            withTimeoutOrNull(LIST_REQUEST_TIMEOUT_MS) { YouTube.artist(artistId).getOrNull() }
+                ?: run {
+                    LogBuffer.log("YouTube.artist($artistId) 실패 또는 타임아웃")
+                    return null
+                }
+
+        // 1단계: 첫 페이지에서 모든 SongItem 모으기
+        val firstPageSongs = artistPage.sections.flatMap { it.items }.filterIsInstance<SongItem>()
+
+        // 2단계: Songs 섹션의 "더보기" endpoint 로 추가 페이지 받기 (continuation 최대 2페이지)
+        val songsSectionEndpoint =
+            artistPage.sections
+                .firstOrNull { section -> section.items.any { it is SongItem } && section.moreEndpoint != null }
+                ?.moreEndpoint
+        val moreSongs = mutableListOf<SongItem>()
+        if (songsSectionEndpoint != null) {
+            try {
+                withTimeoutOrNull(LIST_REQUEST_TIMEOUT_MS) {
+                    val firstMorePage = YouTube.artistItems(songsSectionEndpoint).getOrNull()
+                    firstMorePage?.items?.filterIsInstance<SongItem>()?.let { moreSongs.addAll(it) }
+                    var continuation = firstMorePage?.continuation
+                    var pageCount = 0
+                    while (continuation != null && pageCount < ARTIST_MAX_CONTINUATION_PAGES) {
+                        val contPage = YouTube.artistItemsContinuation(continuation).getOrNull() ?: break
+                        moreSongs.addAll(contPage.items.filterIsInstance<SongItem>())
+                        continuation = contPage.continuation
+                        pageCount++
+                    }
+                }
+            } catch (e: Exception) {
+                LogBuffer.log("artistItems 호출 실패: ${e.message}")
+                reportException(e)
+            }
+        }
+        LogBuffer.log("아티스트($artistId) 첫 페이지 ${firstPageSongs.size}곡 + 더보기 ${moreSongs.size}곡")
+        return firstPageSongs + moreSongs
+    }
+
+    /**
+     * 홈 피드 섹션(필터 전). 10분 안에 받은 게 있으면 그대로, 아니면 (진행 중이면 합류해서) 새로 받는다.
+     * 일부 페이지만 받은 홈은 짧게만(HOME_PARTIAL_MAX_AGE_MS) 믿는다.
+     */
+    private suspend fun homeSections(): List<HomePage.Section>? {
+        val maxAge = HomeFeedPolicy.maxAgeMs(homeFeed.peek(HOME_FEED_KEY), HOME_MAX_AGE_MS, HOME_PARTIAL_MAX_AGE_MS)
+        val age = homeFeed.ageMs(HOME_FEED_KEY)
+        if (age != null && age < maxAge) LogBuffer.log("홈 캐시 사용 (${age / 1000}초 전)")
+        return homeFeed.get(HOME_FEED_KEY, maxAge, ioScope) { fetchHomeSections() }?.sections
+    }
+
+    private suspend fun fetchHomeSections(): HomeSnapshot<HomePage.Section>? {
+        val allSections = mutableListOf<HomePage.Section>()
+        var continuation: String? = null
+        var failed = false
+        for (page in 0 until HOME_MAX_PAGES) {
+            val homeStart = SystemClock.elapsedRealtime()
+            LogBuffer.log("YouTube.home() 호출 시작 (HOME, page=$page)")
+            val result =
+                withTimeoutOrNull(LIST_REQUEST_TIMEOUT_MS) {
+                    YouTube.home(continuation)
+                        .onFailure { LogBuffer.log("YouTube.home() 실패 (HOME, page=$page): ${it.message}"); reportException(it) }
+                        .getOrNull()
+                } ?: run {
+                    LogBuffer.log("YouTube.home() 실패 또는 타임아웃 (HOME, page=$page)")
+                    null
+                }
+            LogBuffer.log("YouTube.home() 완료 (HOME, page=$page), ${SystemClock.elapsedRealtime() - homeStart}ms, sections=${result?.sections?.size ?: -1}")
+            if (result == null) {
+                failed = true
+                break
+            }
+            allSections.addAll(result.sections)
+            continuation = result.continuation
+            if (continuation == null) break
+        }
+        // 중간 페이지가 실패·타임아웃이면 이미 있는 완전한 홈을 덮지 않는다(최대 페이지까지 받았으면 완전한 결과로 친다)
+        val current = homeFeed.peek(HOME_FEED_KEY)
+        if (failed && allSections.isNotEmpty()) {
+            LogBuffer.log(
+                "홈 일부만 받음 (섹션 ${allSections.size}개)" +
+                    if (current?.complete == true) ", 이전 완전한 홈 유지" else ", 짧게만 캐시",
+            )
+        }
+        return HomeFeedPolicy.toStore(allSections, complete = !failed, current = current)
+    }
+
+    /** 홈 섹션의 재생 가능한 곡(숨김 설정은 읽을 때 적용). */
+    private fun recommendedSongs(sections: List<HomePage.Section>?): List<SongItem> =
+        sections.orEmpty()
+            .flatMap { it.items }
+            .filterIsInstance<SongItem>()
+            .filterExplicit(context.dataStore.get(HideExplicitKey, false))
+            .filterVideoSongs(context.dataStore.get(HideVideoSongsKey, false))
+            .distinctBy { it.id }
+
+    /**
+     * 차량 목록에서 누른 곡으로 큐를 만든다.
+     * 1) 방금 화면에 보여준 목록이 있으면 그대로(네트워크·DB 없음).
+     * 2) 없으면(프로세스 재시작 등) DB 에 있는 누른 곡 하나로 바로 재생을 시작하고 나머지는 받아서 앞뒤에 붙인다.
+     * 3) 그것도 안 되면 목록을 받아서(같은 목록을 받는 중이면 합류) 큐를 만든다.
+     */
+    private suspend fun playFromSongList(
+        mediaId: String,
+        startPositionMs: Long,
+        generation: Long,
+    ): MediaItemsWithStartPosition? {
+        val (parentId, songId) = BrowseQueue.splitMediaId(mediaId) ?: return null
+        val start = SystemClock.elapsedRealtime()
+
+        shownSongLists.peek(parentId)?.let { shown ->
+            queueFrom(shown, songId, startPositionMs)?.let { queue ->
+                logTapToQueue("목록 재사용", parentId, start, shown.size)
+                return queue
+            }
+        }
+
+        if (songId != MusicService.SHUFFLE_ACTION) {
+            val tapped = runCatching { database.getSongById(songId) }.getOrNull()
+            if (tapped != null) {
+                ioScope.launch { appendRestOfList(parentId, songId, generation) }
+                logTapToQueue("누른 곡 먼저", parentId, start, 1)
+                return MediaItemsWithStartPosition(listOf(tapped.toMediaItem()), 0, startPositionMs)
+            }
+        }
+
+        // 좋아요 셔플은 목록 전체가 필요해 예전처럼 끝까지 기다린다(로드 자체의 상한은 LIKED_LOAD_BUDGET_MS)
+        val waitMs = if (parentId == LIKED_PARENT_ID) LIKED_LOAD_BUDGET_MS + LIST_REQUEST_TIMEOUT_MS else TAP_LIST_WAIT_MS
+        val songs = withTimeoutOrNull(waitMs) {
+            shownSongLists.get(parentId, Long.MAX_VALUE, ioScope) { loadSongList(parentId) }
+        } ?: return null
+        logTapToQueue("목록 새로 받음", parentId, start, songs.size)
+        return queueFrom(songs, songId, startPositionMs)
+            ?: MediaItemsWithStartPosition(songs.map { it.toMediaItem() }, 0, startPositionMs)
+    }
+
+    private fun queueFrom(
+        songs: List<SongItem>,
+        songId: String,
+        startPositionMs: Long,
+    ): MediaItemsWithStartPosition? {
+        if (songs.isEmpty()) return null
+        if (songId == MusicService.SHUFFLE_ACTION) {
+            return MediaItemsWithStartPosition(songs.shuffled().map { it.toMediaItem() }, 0, C.TIME_UNSET)
+        }
+        val index = songs.indexOfFirst { it.id == songId }
+        if (index < 0) return null
+        return MediaItemsWithStartPosition(songs.map { it.toMediaItem() }, index, startPositionMs)
+    }
+
+    /** 누른 곡 하나로 시작한 큐에 목록의 나머지를 앞뒤로 붙인다. 그사이 다른 곡을 골랐거나 큐가 바뀌었으면 손대지 않는다. */
+    private suspend fun appendRestOfList(
+        parentId: String,
+        songId: String,
+        generation: Long,
+    ) {
+        val songs = shownSongLists.get(parentId, Long.MAX_VALUE, ioScope) { loadSongList(parentId) } ?: return
+        val (before, after) = BrowseQueue.around(songs, { it.id }, songId)
+        if (before.isEmpty() && after.isEmpty()) return
+        val beforeItems = before.map { it.toMediaItem() }
+        val afterItems = after.map { it.toMediaItem() }
+        withContext(Dispatchers.Main) {
+            val player = service.player
+            fun isTappedOnlyQueue() = player.mediaItemCount == 1 && player.currentMediaItem?.mediaId == songId
+            // 목록이 아주 빨리 왔으면 Media3 가 우리가 돌려준 한 곡짜리 큐를 아직 안 넣었을 수 있다.
+            val deadline = SystemClock.elapsedRealtime() + QUEUE_APPLY_WAIT_MS
+            while (!isTappedOnlyQueue() && generation == playRequestGeneration.get() && SystemClock.elapsedRealtime() < deadline) {
+                delay(100)
+            }
+            if (generation != playRequestGeneration.get() || !isTappedOnlyQueue()) return@withContext
+            if (beforeItems.isNotEmpty()) player.addMediaItems(0, beforeItems)
+            if (afterItems.isNotEmpty()) player.addMediaItems(afterItems)
+            // 셔플이 켜져 있으면 붙인 곡들이 셔플 순서의 무작위 위치(누른 곡 앞 포함)에 끼므로 누른 곡을 맨 앞에 두고 다시 섞는다
+            service.reshuffleFromCurrent()
+            LogBuffer.log("누른 곡 앞뒤로 ${beforeItems.size}+${afterItems.size}곡 붙임 ($parentId)")
+            // 목록이 오기 전에 누른 곡이 이미 실패해 멈췄으면(넘길 곡이 없었음) 이제 다음 곡으로 넘긴다
+            service.continueAfterQueueExtended(songId)
+        }
+    }
+
+    override fun onPlayerInteractionFinished(
+        session: MediaSession,
+        controllerInfo: MediaSession.ControllerInfo,
+        playerCommands: Player.Commands,
+    ) {
+        // 차량이 큐를 바꾼 직후(앱 스레드). 셔플이 켜져 있으면 누른 곡이 셔플 순서 맨 앞에 오게 다시 섞는다
+        // (setMediaItems 가 셔플 순서를 무작위로 만들어 누른 곡보다 앞에 놓인 곡은 반복 꺼짐이면 재생되지 않는다).
+        if (playerCommands.contains(Player.COMMAND_SET_MEDIA_ITEM) ||
+            playerCommands.contains(Player.COMMAND_CHANGE_MEDIA_ITEMS)
+        ) {
+            service.reshuffleFromCurrent()
+        }
+    }
+
+    private fun logTapToQueue(
+        how: String,
+        parentId: String,
+        startMs: Long,
+        count: Int,
+    ) {
+        val message = "차량 곡 선택 → 큐 확정 ${SystemClock.elapsedRealtime() - startMs}ms ($how, $parentId, ${count}곡)"
+        LogBuffer.log(message)
+        AudioDiag.event(message)
+    }
 
     private fun drawableUri(
         @DrawableRes id: Int,
@@ -1705,11 +1538,36 @@ constructor(
                     .setTitle(song.title)
                     .setSubtitle(artists.joinToString { it.name })
                     .setArtist(artists.joinToString { it.name })
-                    .setArtworkUri(song.thumbnailUrl?.toUri()?.let { AlbumArtContentProvider.mapUri(it, size = 544) })
+                    .setArtworkUri(song.thumbnailUrl?.toUri()?.let { AlbumArtContentProvider.mapUri(it, size = browseArtSize) })
                     .setIsPlayable(isPlayable)
                     .setIsBrowsable(isBrowsable)
                     .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
                     .build(),
             ).build()
+    }
+
+    private companion object {
+        const val LIKED_PARENT_ID = "${MusicService.PLAYLIST}/${PlaylistEntity.LIKED_PLAYLIST_ID}"
+        const val HOME_FEED_KEY = "home"
+        const val HOME_MAX_PAGES = 4
+        const val HOME_MAX_AGE_MS = 10 * 60_000L
+
+        // 중간 페이지가 실패해 일부만 받은 홈은 이 시간만 믿고 다음 진입 때 다시 받는다
+        const val HOME_PARTIAL_MAX_AGE_MS = 60_000L
+
+        // 차량 목록은 뒤로 가기·재진입마다 다시 요청된다. 그 사이 서버 변경은 이 시간만큼 늦게 보인다.
+        const val BROWSE_LIST_MAX_AGE_MS = 3 * 60_000L
+        const val LIST_REQUEST_TIMEOUT_MS = 10_000L
+        const val TAP_LIST_WAIT_MS = 15_000L
+        const val QUEUE_APPLY_WAIT_MS = 3_000L
+        const val ARTIST_MAX_CONTINUATION_PAGES = 2
+
+        // 좋아요(LM) 연속 페이지 상한(예전 completed() 와 같음)과 전체 로드 시간 상한. 상한에 걸려도 받은 만큼은 캐시한다.
+        const val LIKED_MAX_CONTINUATIONS = 50
+        const val LIKED_LOAD_BUDGET_MS = 60_000L
+
+        // SQLite 바인드 변수 한도(999)보다 작게 나눠 IN (...) 조회
+        const val SQLITE_MAX_IN_ARGS = 900
+        const val MEDIA_ART_SIZE_HINT_KEY = "android.media.extras.MEDIA_ART_SIZE_HINT_PIXELS"
     }
 }

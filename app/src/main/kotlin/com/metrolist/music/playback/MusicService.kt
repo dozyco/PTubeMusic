@@ -218,6 +218,7 @@ import com.metrolist.music.utils.SyncUtils
 import com.metrolist.music.utils.getArtistSeparator
 import com.metrolist.music.utils.joinToArtistString
 import com.metrolist.music.utils.YTPlayerUtils
+import com.metrolist.music.utils.StreamUrlParams
 import com.metrolist.music.utils.cipher.CipherDeobfuscator
 import com.metrolist.music.utils.dataStore
 import com.metrolist.music.utils.get
@@ -236,6 +237,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -538,6 +540,8 @@ class MusicService :
     private var originalQueueSize: Int = 0
 
     private var consecutivePlaybackErr = 0
+    // 라이브(Station)를 연달아 건너뛴 수. 연속 오류와 따로 세서 Station 선반은 지나가되 큐 전체가 Station 이면 멈춘다.
+    private var consecutiveLiveSkips = 0
     private var retryJob: Job? = null
     private var retryCount = 0
     private var initialBufferRecoveryJob: Job? = null
@@ -576,6 +580,33 @@ class MusicService :
     // 스트림 URL 캐시: URL·요청 헤더(발급 클라이언트의 UA·Origin·Referer)·클라이언트·만료와,
     // 해석 중 무효화된 결과가 다시 들어가지 않게 하는 세대 번호를 함께 관리한다.
     private val songUrlCache = StreamUrlCache()
+
+    // 해석한 URL 별 요청 수·받은 바이트(재생 중 403 분류와 진단용), 같은 포맷 재해석 상한, 스킵 안정화 대기
+    private val streamUrlTracker = StreamUrlTracker(clock = android.os.SystemClock::elapsedRealtime)
+    private val sameFormatRefreshBudget = SameFormatRefreshBudget(clock = android.os.SystemClock::elapsedRealtime)
+
+    // 진행 중이거나 막 끝난 같은 포맷 갱신(곡당 하나). 갱신을 기다리던 로드가 seek 로 취소돼도 결과를 다음 로드가 쓴다.
+    private val sameFormatRefreshes =
+        SharedSameFormatRefreshes<StreamReplacement>(clock = android.os.SystemClock::elapsedRealtime)
+
+    // pot 만 거부된 곡이 서로 다른 곡 2개 이상일 때만 전역 pot 생략을 건다(한 곡의 일시적 거부로 켜지 않게)
+    private val potRejectionEvidence = PotRejectionEvidence(clock = android.os.SystemClock::elapsedRealtime)
+    private val resolveSettleGate = ResolveSettleGate(settleMs = RESOLVE_SETTLE_MS)
+    private val streamLoadDiagnostics =
+        StreamLoadDiagnostics(streamUrlTracker) { line ->
+            AudioDiag.event(line)
+            com.metrolist.music.automotive.LogBuffer.log(line)
+        }
+
+    // 재생할 수 없는 라이브 id 를 기억해, 다시 만나면 네트워크 없이 바로 건너뛴다(방송 중 Station 은 24시간,
+    // 공개 예정·종료 직후·프리미어는 곧 재생될 수 있어 LIVE_TENTATIVE_TTL_MS 만)
+    private val liveStreamMemory by lazy {
+        val prefs = getSharedPreferences(LIVE_STREAM_PREFS, Context.MODE_PRIVATE)
+        LiveStreamMemory(
+            load = { LiveStreamMemory.decode(prefs.getString(LIVE_STREAM_PREFS_KEY, null)) },
+            save = { prefs.edit().putString(LIVE_STREAM_PREFS_KEY, LiveStreamMemory.encode(it)).apply() },
+        )
+    }
 
     // Tracks mediaIds for which a recoverSong() coroutine is currently in flight.
     //
@@ -1522,6 +1553,8 @@ class MusicService :
         }
         player.addAnalyticsListener(PlaybackStatsListener(false, this@MusicService))
         player.addAnalyticsListener(AudioDiag.analyticsListener)
+        // 살리지 못한 스트림 로드 오류(응답 코드·바이트 위치·몇 번째 요청·해석 후 경과)를 진단에 남긴다
+        player.addAnalyticsListener(streamLoadDiagnostics)
         // 실험 채널을 바꿀 때 오프로드 중인 sink 에는 속성을 바로 걸지 않으려고 실제 오프로드 여부를 기억한다
         player.addAnalyticsListener(
             object : AnalyticsListener {
@@ -1927,14 +1960,17 @@ class MusicService :
         }
     }
 
-    private fun skipOnError(resume: Boolean = true) {
+    private fun skipOnError(
+        resume: Boolean = true,
+        errorWeight: Int = 2,
+    ) {
         /**
          * Auto skip to the next media item on error.
          *
          * To prevent a "runaway diesel engine" scenario, force the user to take action after
          * too many errors come up too quickly. Pause to show player "stopped" state
          */
-        consecutivePlaybackErr += 2
+        consecutivePlaybackErr += errorWeight
         val nextWindowIndex = player.nextMediaItemIndex
 
         if (consecutivePlaybackErr <= MAX_CONSECUTIVE_ERR && nextWindowIndex != C.INDEX_UNSET) {
@@ -2930,10 +2966,6 @@ class MusicService :
     // naturally (and is therefore safe to mark as fully cached).
     private var lastTransitionedMediaId: String? = null
 
-    // 마지막 수동 전환(스킵/선곡) 시각. 스트림 해석은 이 시각으로부터
-    // RESOLVE_SETTLE_MS 지날 때까지 보류된다 (createDataSourceFactory 참조).
-    @Volatile
-    private var lastManualTransitionMs = Long.MIN_VALUE / 2
     private var previousEpisodePosition: Long = 0L
 
     /**
@@ -2973,13 +3005,21 @@ class MusicService :
         mediaItem: MediaItem?,
         reason: Int,
     ) {
-        // 자연 진행(AUTO)/반복(REPEAT)이 아닌 전환 = 사용자의 스킵·선곡.
-        // 이 시각을 기록해 두면 스트림 해석이 "스킵이 잦아들 때까지" 보류된다.
+        // 자연 진행(AUTO)/반복(REPEAT)이 아닌 전환 = 사용자의 스킵·선곡(오류 건너뛰기 포함).
+        // 곡을 직접 고른 경우만 바로 해석하고, 다음·이전 스킵(SEEK)은 첫 번부터 기다린다(ResolveSettleGate) —
+        // 연타 묶음의 첫 곡도 요청 없이 버려진다. 빈 플레이어에 큐를 처음 채우는 전환(시동 후 큐 복원)은 세지 않는다.
+        val isInitialFill =
+            reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED && lastTransitionedMediaId == null
         if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_AUTO &&
-            reason != Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
+            reason != Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT &&
+            !isInitialFill
         ) {
-            lastManualTransitionMs = android.os.SystemClock.elapsedRealtime()
+            resolveSettleGate.onManualTransition(
+                android.os.SystemClock.elapsedRealtime(),
+                isSkip = reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK,
+            )
         }
+        stalledOnError = null
 
         // The track that was playing before this transition only gets marked as
         // "fully cached" if it advanced AUTOmatically (i.e. it actually finished),
@@ -3057,14 +3097,17 @@ class MusicService :
             currentQueue.hasNextPage() &&
             !(cachedDisableLoadMoreWhenRepeatAll && player.repeatMode == REPEAT_MODE_ALL)
         ) {
+            val queue = currentQueue
             scope.launch(SilentHandler) {
                 val mediaItems =
                     withContext(Dispatchers.IO) {
-                        currentQueue
+                        queue
                             .nextPage()
                             .filterExplicit(cachedHideExplicit)
                             .filterVideoSongs(cachedHideVideoSongs)
                     }
+                // 받는 사이 큐가 바뀌었으면(차량 선곡 등) 예전 큐의 곡을 붙이지 않는다
+                if (queue !== currentQueue) return@launch
                 if (player.playbackState != STATE_IDLE && mediaItems.isNotEmpty()) {
                     player.addMediaItems(mediaItems)
                     if (player.shuffleModeEnabled) {
@@ -3123,9 +3166,11 @@ class MusicService :
 
         if (playbackState == Player.STATE_READY) {
             consecutivePlaybackErr = 0
+            consecutiveLiveSkips = 0
             retryCount = 0
             waitingForNetworkConnection.value = false
             retryJob?.cancel()
+            stalledOnError = null
 
             player.currentMediaItem?.mediaId?.let { mediaId ->
                 resetRetryCount(mediaId)
@@ -3273,6 +3318,12 @@ class MusicService :
             } else if (player.playbackState == Player.STATE_IDLE) {
                 closeAudioEffectSession()
             }
+        }
+        if (events.contains(EVENT_TIMELINE_CHANGED) &&
+            !events.containsAny(Player.EVENT_PLAYBACK_STATE_CHANGED, Player.EVENT_PLAY_WHEN_READY_CHANGED)
+        ) {
+            // 큐에 곡이 붙거나 빠지면 다음 곡 유무가 바뀌므로 크로스페이드 예약을 다시 계산한다(누른 곡 먼저 → 목록 붙임)
+            scheduleCrossfade()
         }
         if (events.containsAny(EVENT_TIMELINE_CHANGED, EVENT_POSITION_DISCONTINUITY)) {
             currentMediaMetadata.value = player.currentMetadata
@@ -3568,14 +3619,35 @@ class MusicService :
             return
         }
 
-        // 재생 가능한 포맷이 없는 곡(OTF 전용)은 다시 해석해도 같으므로 요청을 반복하지 않고 바로 넘긴다
-        if (mediaId != null &&
-            generateSequence(error as Throwable) { it.cause }.any { it is YTPlayerUtils.NoPlayableFormatException }
-        ) {
-            Timber.tag(TAG).w("Song $mediaId has no ranged audio format (OTF only), skipping without retry")
+        // 재생 가능한 포맷이 없는 곡(OTF 전용·라이브)은 다시 해석해도 같으므로 요청을 반복하지 않고 바로 넘긴다
+        val noPlayableFormat =
+            generateSequence(error as Throwable) { it.cause }
+                .filterIsInstance<YTPlayerUtils.NoPlayableFormatException>()
+                .firstOrNull()
+        if (mediaId != null && noPlayableFormat != null) {
+            val isLive = noPlayableFormat is YTPlayerUtils.LiveStreamUnsupportedException
+            Timber.tag(TAG).w("Song $mediaId has no ranged audio format (live=$isLive), skipping without retry")
             markSongAsFailed(mediaId)
-            // 다음 곡이 자기 자신이면(곡 하나 + 전체 반복) 넘겨도 같은 곡을 다시 해석하므로 멈춘다
-            if (player.nextMediaItemIndex == player.currentMediaItemIndex) stopOnError() else handleFinalFailure()
+            // 다음 곡이 자기 자신이면(곡 하나 + 전체 반복) 넘겨도 같은 곡을 다시 해석하므로 멈춘다.
+            // 라이브는 기억해 두어 다음부터 요청 없이 실패하므로 연속 건너뛰기에 가볍게 센다(Station 선반을 지나 일반 곡까지 가게).
+            if (player.nextMediaItemIndex == player.currentMediaItemIndex) {
+                // 곡 하나 + 전체 반복(차량에서 누른 곡 하나로 먼저 시작한 큐 포함) — 나머지 목록이 붙으면 이어서 넘긴다
+                rememberStalledOnError(canAdvance = false, errorWeight = if (isLive) 1 else 2)
+                stopOnError()
+            } else if (isLive) {
+                // Station 은 고장이 아니라 원래 못 트는 항목이라 연속 오류로 세지 않는다(홈 'Listen together' 선반은
+                // Station 이 6개 넘게 이어져 오류 한도 5에 걸려 멈췄다). 큐 전체가 Station 이어도 끝없이 돌지 않게 따로 센다.
+                consecutiveLiveSkips++
+                if (consecutiveLiveSkips > MAX_CONSECUTIVE_LIVE_SKIPS) {
+                    Timber.tag(TAG).w("Skipped $consecutiveLiveSkips live items in a row, stopping")
+                    consecutiveLiveSkips = 0
+                    stopOnError()
+                } else {
+                    handleFinalFailure(errorWeight = 0)
+                }
+            } else {
+                handleFinalFailure(errorWeight = 2)
+            }
             return
         }
 
@@ -3604,7 +3676,7 @@ class MusicService :
 
             isExpiredUrlError(error) -> {
                 Timber.tag(TAG).d("Expired URL (403/410) detected, refreshing stream URL")
-                handleExpiredUrlError(mediaId, failedStreamClient)
+                handleExpiredUrlError(mediaId, failedStreamClient, isHttpForbidden = true)
                 return
             }
 
@@ -3845,17 +3917,23 @@ class MusicService :
     private fun handleExpiredUrlError(
         mediaId: String?,
         failedStreamClient: String?,
+        isHttpForbidden: Boolean = false,
     ) {
         if (mediaId == null) {
             handleFinalFailure()
             return
         }
 
+        // 재생 중(이미 데이터를 받던 URL)에 난 403 은 서명 문제일 수 없으므로 cipher 설정을 다시 받지 않는다
+        val firstRequestRejected = streamUrlTracker.latest(mediaId)?.isFirstRequest ?: true
         refreshStreamAndRetry(
             mediaId = mediaId,
             failedStreamClient = failedStreamClient,
-            refreshCipherConfig = true,
-            retryReason = "expired URL error",
+            refreshCipherConfig = !isHttpForbidden || firstRequestRejected,
+            retryReason = if (isHttpForbidden) "HTTP 403/410" else "expired URL error",
+            // 거부된 URL 은 기다려도 그대로라 바로 다시 해석한다(1초 고정 대기 제거). 해석 실패·파싱 오류는 요청이
+            // 몰리지 않게 기존 대기를 둔다.
+            retryDelayMs = if (isHttpForbidden) 0L else RETRY_DELAY_MS,
         )
     }
 
@@ -3865,6 +3943,7 @@ class MusicService :
         refreshCipherConfig: Boolean,
         retryReason: String,
         markClientFailed: Boolean = true,
+        retryDelayMs: Long = RETRY_DELAY_MS,
     ) {
         if (hasExceededRetryLimit(mediaId)) {
             Timber.tag(TAG).w("Song $mediaId reached the retry limit during $retryReason")
@@ -3893,12 +3972,13 @@ class MusicService :
         }
 
         if (refreshCipherConfig) {
-            // A rejection can mean the cipher produced a wrong-but-non-throwing signature. If a
-            // rate-limited refresh corrects the table, allow WEB_REMIX again on the next resolution.
+            // A rejection can mean the cipher produced a wrong-but-non-throwing signature, so let a
+            // rate-limited refresh correct the table for later resolutions. WEB_REMIX exclusions are
+            // NOT cleared here: that re-resolved the just-rejected song on WEB_REMIX seconds later,
+            // which 403'd again and wasted a retry plus ~6 s (car report 06:58).
             scope.launch {
                 if (CipherDeobfuscator.onStreamRejected()) {
-                    Timber.tag(TAG).d("Player config changed after stream rejection — restoring WEB_REMIX")
-                    YTPlayerUtils.clearWebRemixFailures()
+                    Timber.tag(TAG).d("Player config changed after stream rejection")
                 }
             }
         }
@@ -3908,7 +3988,7 @@ class MusicService :
         retryJob?.cancel()
         retryJob =
             scope.launch {
-                delay(RETRY_DELAY_MS)
+                if (retryDelayMs > 0) delay(retryDelayMs)
 
                 // 곡·위치가 바뀌었으면 사용자가 이미 다른 동작을 한 것이라 건너뛴다. playWhenReady 는
                 // 보지 않는다(포커스 일시 손실로 멈춰도 다시 준비는 해 둬야 GAIN 때 재생된다).
@@ -3997,18 +4077,79 @@ class MusicService :
     /**
      * Handles final failure when all recovery attempts have been exhausted.
      */
-    private fun handleFinalFailure() {
+    private fun handleFinalFailure(errorWeight: Int = 2) {
         val autoSkipOnError = dataStore.get(AutoSkipNextOnErrorKey, false)
         val autoplay = dataStore.get(AutoplayKey, true)
         val canAdvance = player.hasNextMediaItem()
+        rememberStalledOnError(canAdvance, errorWeight, autoSkipOnError, autoplay)
 
         if (autoSkipOnError || (autoplay && canAdvance)) {
             Timber.tag(TAG).d("All recovery attempts exhausted, auto-skipping to next track")
-            skipOnError(resume = player.playWhenReady)
+            skipOnError(resume = player.playWhenReady, errorWeight = errorWeight)
         } else {
             Timber.tag(TAG).d("All recovery attempts exhausted, stopping playback")
             stopOnError()
         }
+    }
+
+    // 넘길 다음 곡이 아직 없어서 최종 실패 뒤 멈춘 곡(차량에서 누른 곡 하나로 먼저 시작한 큐). 나머지 목록이 붙으면
+    // 목록을 먼저 받았을 때와 같이 다음 곡으로 넘긴다. 곡 전환·재생 준비 완료 때 지운다.
+    private class StalledOnError(
+        val mediaId: String,
+        val resume: Boolean,
+        val errorWeight: Int,
+    )
+
+    private var stalledOnError: StalledOnError? = null
+
+    private fun rememberStalledOnError(
+        canAdvance: Boolean,
+        errorWeight: Int,
+        autoSkipOnError: Boolean = dataStore.get(AutoSkipNextOnErrorKey, false),
+        autoplay: Boolean = dataStore.get(AutoplayKey, true),
+    ) {
+        // pause 하기 전에 재생 의도를 읽어 둔다. 자동 진행·오류 건너뛰기를 모두 끈 사용자는 전체 목록 경로처럼 멈춘다.
+        stalledOnError =
+            player.currentMediaItem?.mediaId
+                ?.takeIf { (autoSkipOnError || autoplay) && !canAdvance }
+                ?.let { StalledOnError(it, player.playWhenReady, errorWeight) }
+    }
+
+    /**
+     * 누른 곡 하나짜리 큐에 나머지 목록을 붙인 직후 호출한다(메인 스레드). 그 곡이 이미 최종 실패로 멈춰 있었으면
+     * 다음 곡으로 넘긴다. 403·IO 복구 대기 중인 오류는 최종 실패를 거치지 않아 기록되지 않으므로 건너뛰지 않는다.
+     */
+    fun continueAfterQueueExtended(mediaId: String) {
+        val stalled = stalledOnError ?: return
+        stalledOnError = null
+        val shouldContinue =
+            BrowseQueue.shouldContinueAfterAppend(
+                stalledId = stalled.mediaId,
+                tappedId = mediaId,
+                currentId = player.currentMediaItem?.mediaId,
+                // 그사이 사용자가 다시 재생했으면(prepare 하면 playerError 가 지워진다) 손대지 않는다
+                hasError = player.playbackState == Player.STATE_IDLE && player.playerError != null,
+                hasNext = player.hasNextMediaItem(),
+            )
+        if (shouldContinue) skipOnError(resume = stalled.resume, errorWeight = stalled.errorWeight)
+    }
+
+    /** 차량 등 외부 컨트롤러가 큐를 통째로 바꿀 때, 예전 큐(라디오 등)의 이어 받기가 새 큐 뒤에 붙지 않게 끊는다. */
+    fun detachQueueSource() {
+        currentQueue = EmptyQueue
+        queueTitle = null
+    }
+
+    /**
+     * 바깥(차량 등)에서 큐를 바꾸거나 이어 붙인 뒤 부른다. 셔플이 켜져 있으면 지금 곡을 셔플 순서 맨 앞에 두고 나머지를
+     * 다시 섞는다. ExoPlayer 의 setMediaItems/addMediaItems 는 셔플 순서에 곡을 무작위로 끼워 넣어서, 지금 곡보다
+     * 앞에 놓인 곡은 반복 꺼짐이면 재생되지 않는다.
+     */
+    fun reshuffleFromCurrent() {
+        if (!player.shuffleModeEnabled || player.mediaItemCount == 0) return
+        // 차량 큐는 한 목록이라 '원래 목록 먼저' 경계가 없다. 이전 폰 큐의 originalQueueSize 가 남아 있으면 엉뚱한 곳에서 나뉜다.
+        originalQueueSize = 0
+        applyShuffleOrder(player.currentMediaItemIndex, player.mediaItemCount, shufflePlaylistFirst = false)
     }
 
     override fun onDeviceVolumeChanged(
@@ -4043,27 +4184,239 @@ class MusicService :
                     .Factory()
                     .setCache(playerCache)
                     .setUpstreamDataSourceFactory(
-                        DefaultDataSource.Factory(
-                            this,
-                            OkHttpDataSource.Factory(
-                                OkHttpClient
-                                    .Builder()
-                                    .proxy(YouTube.proxy)
-                                    .proxyAuthenticator { _, response ->
-                                        YouTube.proxyAuth?.let { auth ->
-                                            response.request
-                                                .newBuilder()
-                                                .header("Proxy-Authorization", auth)
-                                                .build()
-                                        } ?: response.request
-                                    }.build(),
+                        // 실제 HTTP 요청 바로 위: URL 별 요청 수를 세고, 살릴 수 있는 403 은 그 자리에서 새 URL 로 다시 연다
+                        ForbiddenRecoveringDataSource.Factory(
+                            DefaultDataSource.Factory(
+                                this,
+                                OkHttpDataSource.Factory(
+                                    OkHttpClient
+                                        .Builder()
+                                        .proxy(YouTube.proxy)
+                                        .proxyAuthenticator { _, response ->
+                                            YouTube.proxyAuth?.let { auth ->
+                                                response.request
+                                                    .newBuilder()
+                                                    .header("Proxy-Authorization", auth)
+                                                    .build()
+                                            } ?: response.request
+                                        }.build(),
+                                ),
+                                // User-Agent는 스트림 URL을 발급한 클라이언트와 일치해야 하므로
+                                // 여기 고정하지 않고 createDataSourceFactory에서 dataSpec 헤더로 싣는다.
                             ),
-                            // User-Agent는 스트림 URL을 발급한 클라이언트와 일치해야 하므로
-                            // 여기 고정하지 않고 createDataSourceFactory에서 dataSpec 헤더로 싣는다.
+                            streamUrlTracker,
+                            forbiddenStreamHandler,
                         ),
                     ),
             ).setCacheWriteDataSinkFactory(null)
             .setFlags(FLAG_IGNORE_CACHE_ON_ERROR)
+
+    private fun streamDiag(message: String) {
+        AudioDiag.event(message)
+        com.metrolist.music.automotive.LogBuffer.log(message)
+    }
+
+    /**
+     * googlevideo 403/410 을 로더 스레드에서 그 자리에서 살린다(오류가 플레이어까지 가지 않음).
+     * - pot 을 붙인 새 URL 이 첫 요청부터 거부: 같은 URL 에서 pot 만 빼고 한 번 더 연다. 서로 다른 곡 2개 이상에서
+     *   그렇게 통과하면 토큰이 거부 사유인 것이라 잠시 pot 을 붙이지 않는다(곡마다 헛요청이 늘지 않게).
+     * - 받던 WEB_REMIX URL 의 이어받기 거부: 받던 파일과 같은 변형을 WEB_REMIX 로 다시 받아(/player 1회, 곡당 1회·
+     *   전체 20초 상한) 같은 바이트 위치부터 이어 받는다. 버퍼가 남아 있는 동안 끝나 소리가 끊기지 않고 774 가 유지된다.
+     *   갱신은 곡마다 하나만 서비스 스코프에서 돌아, 기다리던 로드가 seek 로 취소돼도 다음 로드가 그 결과를 쓴다.
+     * 그 밖에는 오류를 그대로 올려 기존 복구(폴백 클라이언트로 현재 위치에서 다시 준비)로 넘긴다.
+     */
+    private val forbiddenStreamHandler =
+        object : ForbiddenStreamHandler {
+            override fun replacementFor(failure: ForbiddenStreamFailure): StreamReplacement? {
+                val snapshot = failure.snapshot ?: return null
+                // 같은 URL 거부에 진행 중이거나 막 성공한 갱신이 있으면 예산과 무관하게 합류한다(/player 추가 없음)
+                val shared = sameFormatRefreshes.joinable(failure.mediaId, failure.url)
+                val action =
+                    ForbiddenStreamDecider.decide(
+                        responseCode = failure.responseCode,
+                        snapshot = snapshot,
+                        refreshAllowed = shared != null || sameFormatRefreshBudget.canRefresh(failure.mediaId),
+                    )
+                val where =
+                    "${failure.mediaId} 요청#${snapshot.requests} pos=${failure.position} " +
+                        "해석후 ${snapshot.secondsSinceResolved(streamUrlTracker.now())}s ${snapshot.meta.clientName}/${snapshot.meta.itag}"
+                return when (action) {
+                    ForbiddenStreamDecider.Action.RETRY_WITHOUT_POT -> {
+                        val url = StreamUrlParams.remove(failure.url, "pot")
+                        streamDiag("HTTP ${failure.responseCode}: $where — pot 붙인 새 URL 거부, pot 빼고 다시 시도")
+                        streamUrlTracker.register(
+                            url,
+                            snapshot.meta.copy(hasPot = false, variant = StreamUrlTracker.VARIANT_NO_POT),
+                        )
+                        StreamReplacement(failure.mediaId, failure.url, url, action)
+                    }
+
+                    ForbiddenStreamDecider.Action.REFRESH_SAME_FORMAT -> {
+                        if (shared == null && !snapshot.meta.hasPot && snapshot.meta.clientName == "WEB_REMIX") {
+                            // pot 없는 URL 이 받던 도중 거부됨 = pot 생략이 틀렸다는 증거 → 억제를 풀고 이번 갱신부터 pot 을 붙인다
+                            potRejectionEvidence.reset()
+                            if (YTPlayerUtils.clearStreamPotSuppression()) {
+                                streamDiag("pot 없는 URL 재생 중 거부: ${failure.mediaId} — pot 생략 해제")
+                            }
+                        }
+                        refreshSameFormatUrl(failure, snapshot, where, shared)
+                    }
+
+                    ForbiddenStreamDecider.Action.GIVE_UP -> null
+                }
+            }
+
+            override fun onReplacementOpened(
+                replacement: StreamReplacement,
+                error: java.io.IOException?,
+            ) {
+                val id = replacement.mediaId
+                val code = error?.let(::httpResponseCodeOf)
+                val rejected = error != null && ForbiddenStreamDecider.isUrlRejected(code)
+                val cause = code?.let { "HTTP $it" } ?: error?.javaClass?.simpleName
+                when (replacement.action) {
+                    ForbiddenStreamDecider.Action.RETRY_WITHOUT_POT ->
+                        when {
+                            error == null -> {
+                                songUrlCache.replaceUrl(id, replacement.failedUrl, replacement.url, onlyIfPresent = true)
+                                if (potRejectionEvidence.record(id)) {
+                                    YTPlayerUtils.suppressStreamPot(STREAM_POT_SUPPRESS_MS)
+                                    streamDiag("pot 없이 통과: $id — 여러 곡에서 반복, ${STREAM_POT_SUPPRESS_MS / 60_000}분간 pot 생략")
+                                } else {
+                                    streamDiag("pot 없이 통과: $id — 이 곡만 pot 없는 URL 사용(전역 억제는 보류)")
+                                }
+                            }
+                            rejected -> streamDiag("pot 없이도 거부: $id ($cause) — URL 자체 거부, 기존 복구로")
+                            else -> streamDiag("pot 없는 URL 열기 실패: $id ($cause) — 기존 복구로")
+                        }
+
+                    ForbiddenStreamDecider.Action.REFRESH_SAME_FORMAT -> {
+                        // 같은 파일로 확인된 새 URL 은 응답 코드로 거부됐을 때만 버린다. 네트워크 순단·시간 초과·취소로 못 연
+                        // 것이면 URL 은 멀쩡하므로 캐시에 둔다 — 로더 재시도가 죽은 옛 URL 로 다시 403 을 받고(20초 간격)
+                        // 포기하지 않게. 지금도 옛 URL 이 들어 있을 때만 바꾼다(그사이 무효화·재해석됐으면 손대지 않음).
+                        if (!rejected) {
+                            songUrlCache.replaceUrl(
+                                id,
+                                replacement.failedUrl,
+                                replacement.url,
+                                replacement.requestHeaders,
+                                replacement.clientName,
+                                replacement.expiresInSeconds,
+                                onlyIfPresent = true,
+                            )
+                        }
+                        when {
+                            error == null -> streamDiag("같은 포맷 새 URL로 이어받기 성공: $id (끊김 없이 유지)")
+                            rejected -> streamDiag("같은 포맷 새 URL도 거부: $id ($cause) — 기존 복구로")
+                            code != null -> streamDiag("같은 포맷 새 URL 열기 실패: $id ($cause) — 새 URL 유지, 재시도")
+                            else -> streamDiag("같은 포맷 새 URL 열기 실패(네트워크): $id ($cause) — 새 URL 유지, 재시도")
+                        }
+                    }
+
+                    ForbiddenStreamDecider.Action.GIVE_UP -> Unit
+                }
+            }
+        }
+
+    /**
+     * 같은 포맷 새 URL 을 받는다(로더 스레드, 블로킹). 같은 URL 거부에 대한 갱신이 진행 중이거나 막 끝났으면 거기에
+     * 합류하고, 아니면 예산을 얻어 서비스 스코프에서 곡당 하나만 돌린다 — 기다리던 로드가 seek 로 취소돼도 결과는
+     * 캐시에 들어가 다음 로드가 /player 없이 쓴다. 곡을 떠나 취소되면 갱신도 취소한다.
+     */
+    private fun refreshSameFormatUrl(
+        failure: ForbiddenStreamFailure,
+        snapshot: StreamUrlTracker.Snapshot,
+        where: String,
+        joinable: kotlinx.coroutines.Deferred<StreamReplacement?>?,
+    ): StreamReplacement? {
+        val pending =
+            joinable?.also { streamDiag("HTTP ${failure.responseCode}: $where — 진행 중인 같은 포맷 갱신에 합류") }
+                ?: run {
+                    // 받던 파일의 길이를 모르면 새 URL 이 같은 파일인지 가릴 수 없다 → /player 를 보내지 않고 예산도 쓰지 않는다
+                    if (snapshot.meta.contentLength == null) {
+                        streamDiag("같은 포맷 갱신 생략: ${failure.mediaId} 길이 정보 없음")
+                        return null
+                    }
+                    if (Thread.currentThread().isInterrupted) {
+                        throw java.io.InterruptedIOException("Load canceled before same-format refresh")
+                    }
+                    val ticket = sameFormatRefreshBudget.tryAcquire(failure.mediaId) ?: return null
+                    streamDiag("HTTP ${failure.responseCode}: $where — 재생 중 거부, 같은 포맷 새 URL 받는 중")
+                    // 로더가 취소돼도 결과를 잃지 않게 서비스 스코프(SupervisorJob)에서 돌린다
+                    scope
+                        .async(Dispatchers.IO) { resolveSameFormat(failure, snapshot, ticket) }
+                        .also { sameFormatRefreshes.put(failure.mediaId, failure.url, it) }
+                }
+        return try {
+            runBlocking { pending.await() }
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            // seek 로 취소된 것이면 계속 받아 다음 로드가 쓰게 둔다. 곡을 떠났으면 취소한다(지나친 곡에 /player 를 끝까지
+            // 보내지 않음 — 보내기 전이면 예산도 돌려받는다)
+            scope.launch { if (player.currentMediaItem?.mediaId != failure.mediaId) pending.cancel() }
+            throw java.io.InterruptedIOException("Load canceled during same-format refresh")
+        } catch (e: CancellationException) {
+            null
+        }
+    }
+
+    /** 같은 포맷 재해석 본체(서비스 스코프). 예외를 밖으로 던지지 않고 실패는 null 로 알린다(취소만 전파). */
+    private suspend fun resolveSameFormat(
+        failure: ForbiddenStreamFailure,
+        snapshot: StreamUrlTracker.Snapshot,
+        ticket: SameFormatRefreshBudget.Ticket,
+    ): StreamReplacement? {
+        val playerRequested = java.util.concurrent.atomic.AtomicBoolean(false)
+        val result = YTPlayerUtils.refreshSameFormat(failure.mediaId, snapshot.meta) { playerRequested.set(true) }
+        val data =
+            result.getOrElse { error ->
+                if (error is CancellationException || !coroutineContext.isActive) {
+                    // /player 를 보내기 전에 취소됐으면(곡을 떠남) 요청하지 않은 시도이므로 예산을 돌려준다
+                    if (!playerRequested.get()) sameFormatRefreshBudget.release(ticket)
+                    throw error as? CancellationException ?: CancellationException("Same-format refresh canceled")
+                }
+                streamDiag("같은 포맷 갱신 실패: ${failure.mediaId} | ${error.javaClass.simpleName}: ${error.message?.take(120)}")
+                return null
+            }
+        val format = data.format
+        if (!ForbiddenStreamDecider.isSameFile(snapshot.meta, format.itag, format.contentLength, format.lastModified)) {
+            streamDiag(
+                "같은 포맷 갱신 거부: ${failure.mediaId} 파일이 다름 (itag ${snapshot.meta.itag}→${format.itag}, " +
+                    "clen ${snapshot.meta.contentLength}→${format.contentLength}, lmt ${snapshot.meta.lastModified}→${format.lastModified})",
+            )
+            return null
+        }
+        streamUrlTracker.register(
+            data.streamUrl,
+            snapshot.meta.copy(
+                resolvedAtMs = streamUrlTracker.now(),
+                hasPot = data.urlInfo?.hasPot ?: StreamUrlParams.has(data.streamUrl, "pot"),
+                variant = StreamUrlTracker.VARIANT_REFRESHED,
+            ),
+        )
+        val headers = data.effectiveStreamHeaders()
+        // 옛 URL 이 지금도 캐시에 있을 때만 새 URL 로 바꾼다 — seek 뒤 다음 로드가 옛 URL 로 헛 403 을 받지 않고 바로
+        // 새 URL 을 연다. 그사이 무효화(폴백 재해석)됐으면 넣지 않는다(다른 포맷 바이트와 섞이지 않게).
+        songUrlCache.replaceUrl(
+            failure.mediaId,
+            failure.url,
+            data.streamUrl,
+            headers,
+            data.streamClient,
+            data.streamExpiresInSeconds,
+            onlyIfPresent = true,
+        )
+        data.urlInfo?.let { streamDiag("새 URL: ${failure.mediaId} ${it.describe()}") }
+        return StreamReplacement(
+            mediaId = failure.mediaId,
+            failedUrl = failure.url,
+            url = data.streamUrl,
+            action = ForbiddenStreamDecider.Action.REFRESH_SAME_FORMAT,
+            requestHeaders = headers,
+            clientName = data.streamClient,
+            expiresInSeconds = data.streamExpiresInSeconds,
+        )
+    }
 
     private var isSilenceSkipping = false
 
@@ -4395,19 +4748,31 @@ class MusicService :
                 Timber.tag(TAG).i("BYPASSING CACHE for $mediaId due to quality change")
             }
 
+            // 재생할 수 없는 라이브로 기억된 곡은 네트워크 없이 바로 건너뛴다
+            if (liveStreamMemory.isKnownLive(mediaId)) {
+                streamDiag("$LIVE_SKIP_MESSAGE: $mediaId (기억된 라이브, 요청 없음)")
+                throw PlaybackException(
+                    LIVE_SKIP_MESSAGE,
+                    YTPlayerUtils.LiveStreamUnsupportedException(mediaId, hasHls = false, ongoing = true),
+                    PlaybackException.ERROR_CODE_REMOTE_ERROR,
+                )
+            }
+
             val resolveMark = StreamResolveMark(mediaId)
             resolvingStreamMark.set(resolveMark)
             try {
                 // ── 스킵 안정화 대기 (봇 플래그 예방) ──────────────────────────
-                // 수동 스킵/선곡 직후에는 /player 해석을 바로 쏘지 않고 잠깐 기다린다.
+                // 다음·이전 스킵과 빠르게 연달아 선곡할 때는 /player 해석을 바로 쏘지 않고 잠깐 기다린다.
                 // 연속 스킵은 곡마다 innertube 요청을 터뜨려 YouTube가 봇으로 판정하는
                 // 유력 원인(2026-08 두 차례 계정 플래그). 대기 중 또 스킵하면 이 로드는
                 // ExoPlayer가 취소(스레드 인터럽트)하므로 지나친 곡은 네트워크 요청 없이
-                // 버려지고, 최종적으로 머문 곡만 해석된다. 자동 진행(AUTO)은 타임스탬프를
-                // 찍지 않으므로 대기 없이 기존과 동일하게 즉시 해석된다.
-                while (android.os.SystemClock.elapsedRealtime() - lastManualTransitionMs < RESOLVE_SETTLE_MS) {
+                // 버려지고, 최종적으로 머문 곡만 해석된다. 곡을 직접 고른 경우만 바로 해석하고,
+                // 스킵은 첫 번부터 기다린다. 자동 진행(AUTO)·시동 후 큐 복원은 기다리지 않는다(ResolveSettleGate).
+                var settleWaitMs = resolveSettleGate.remainingWaitMs(android.os.SystemClock.elapsedRealtime())
+                while (settleWaitMs > 0) {
                     try {
-                        Thread.sleep(150)
+                        Thread.sleep(settleWaitMs.coerceAtMost(150L))
+                        settleWaitMs = resolveSettleGate.remainingWaitMs(android.os.SystemClock.elapsedRealtime())
                     } catch (e: InterruptedException) {
                         Thread.currentThread().interrupt()
                         throw PlaybackException(
@@ -4433,6 +4798,15 @@ class MusicService :
                             ),
                         )
                     }.getOrElse { throwable ->
+                        if (throwable is YTPlayerUtils.LiveStreamUnsupportedException) {
+                            // 다시 만나면 요청 없이 건너뛰도록 기억한다(방송 중 Station 은 24시간, 나머지는 짧게)
+                            liveStreamMemory.remember(
+                                mediaId,
+                                if (throwable.ongoing) LIVE_ONGOING_TTL_MS else LIVE_TENTATIVE_TTL_MS,
+                            )
+                            streamDiag(throwable.message ?: "$LIVE_SKIP_MESSAGE: $mediaId")
+                            throw PlaybackException(LIVE_SKIP_MESSAGE, throwable, PlaybackException.ERROR_CODE_REMOTE_ERROR)
+                        }
                         AudioDiag.event("스트림 해석 실패: $mediaId | ${throwable.javaClass.simpleName}: ${throwable.message?.take(200)}")
                         com.metrolist.music.automotive.LogBuffer.log("스트림 해석 실패: $mediaId | ${throwable.message?.take(200)}")
                         when (throwable) {
@@ -4470,9 +4844,10 @@ class MusicService :
                     requireNotNull(playbackData) {
                         getString(R.string.error_unknown)
                     }
+                // URL 구성(pot·n·해독기·검증)을 함께 남겨 다음 차량 리포트로 재생 중 403 원인을 가린다
                 AudioDiag.event(
                     "스트림 확보: $mediaId client=${nonNullPlayback.streamClient} itag=${nonNullPlayback.format.itag} " +
-                        "${nonNullPlayback.format.bitrate / 1000}kbps",
+                        "${nonNullPlayback.format.bitrate / 1000}kbps ${nonNullPlayback.urlInfo?.describe() ?: ""}".trimEnd(),
                 )
                 run {
                     val format = nonNullPlayback.format
@@ -4528,6 +4903,18 @@ class MusicService :
                         expiresInSeconds = nonNullPlayback.streamExpiresInSeconds,
                         expectedGeneration = cacheGeneration,
                     )
+                    streamUrlTracker.register(
+                        streamUrl,
+                        StreamUrlTracker.Meta(
+                            mediaId = mediaId,
+                            clientName = nonNullPlayback.streamClient,
+                            itag = format.itag,
+                            contentLength = format.contentLength,
+                            lastModified = format.lastModified,
+                            resolvedAtMs = android.os.SystemClock.elapsedRealtime(),
+                            hasPot = nonNullPlayback.urlInfo?.hasPot ?: StreamUrlParams.has(streamUrl, "pot"),
+                        ),
+                    )
 
                     nonNullPlayback.playbackTracking?.videostatsPlaybackUrl?.baseUrl?.let {
                         playbackUrlCache[cacheKey(mediaId)] = it
@@ -4553,7 +4940,7 @@ class MusicService :
             ExtractorsFactory {
                 arrayOf(MatroskaExtractor(), FragmentedMp4Extractor(), Mp4Extractor())
             },
-        )
+        ).setLoadErrorHandlingPolicy(StreamLoadErrorPolicy())
 
     private fun createRenderersFactory(
         eqProcessor: CustomEqualizerAudioProcessor,
@@ -4626,6 +5013,8 @@ class MusicService :
             .Builder(this@MusicService)
             .setEnableFloatOutput(enableFloatOutput)
             .setEnableAudioTrackPlaybackParams(useAudioTrackPlaybackParams)
+            // 배속용 8배 버퍼(~3초) 대신 2배(~0.77초): 시작·스킵·복구 때 첫 소리와 게인 반영이 빨라진다
+            .setAudioTrackBufferSizeProvider(CappedSpeedAudioTrackBufferSizeProvider)
             .setAudioProcessorChain(
                 DefaultAudioSink.DefaultAudioProcessorChain(
                     // 2. Inject processor into audio pipeline
@@ -5660,6 +6049,7 @@ class MusicService :
         const val PERSISTENT_AUTOMIX_FILE = "persistent_automix.data"
         const val PERSISTENT_PLAYER_STATE_FILE = "persistent_player_state.data"
         const val MAX_CONSECUTIVE_ERR = 5
+        const val MAX_CONSECUTIVE_LIVE_SKIPS = 30
 
         // 덕킹 회피로 양보한 뒤 안내음 재생을 확인하기까지 기다리는 시간(내비 TTS 합성 시간 포함)
         const val YIELD_CONFIRM_MS = 2_000L
@@ -5668,8 +6058,21 @@ class MusicService :
         // 관련 곡(빠른 선곡용) 수집 최소 간격 — 곡당 요청 수 절감 (봇 플래그 예방)
         const val RELATED_FETCH_MIN_INTERVAL_MS = 10 * 60 * 1000L
 
-        // 수동 스킵/선곡 후 스트림 해석까지의 안정화 대기 — 연속 스킵 시 요청 폭주 차단
+        // 다음·이전 스킵(첫 번부터)과 빠른 연속 선곡 때 스트림 해석까지의 안정화 대기 — 연타 묶음의 요청 폭주 차단(ResolveSettleGate)
         const val RESOLVE_SETTLE_MS = 1_500L
+
+        // pot 이 거부 사유로 확인되면(서로 다른 곡 2개 이상) WEB_REMIX URL 에 pot 을 붙이지 않는 시간
+        private const val STREAM_POT_SUPPRESS_MS = 10 * 60_000L
+
+        // 재생할 수 없는 라이브(Station) 기억 저장소와 건너뛸 때 남기는 문구
+        private const val LIVE_STREAM_PREFS = "live_streams"
+        private const val LIVE_STREAM_PREFS_KEY = "unplayable_live"
+        private const val LIVE_SKIP_MESSAGE = "라이브 방송(Station)은 아직 재생할 수 없어 건너뜀"
+
+        // 방송 중으로 확정된 Station 은 하루, 공개 예정·종료 직후·프리미어는 곧 재생될 수 있어 짧게만 기억한다
+        // (큐·다시 누르기 묶음은 덮으면서 공개 직후에는 다시 해석되게)
+        private const val LIVE_ONGOING_TTL_MS = 24 * 60 * 60_000L
+        private const val LIVE_TENTATIVE_TTL_MS = 30 * 60_000L
 
         private const val INITIAL_BUFFER_RECOVERY_DELAY_MS = 15_000L
         private const val INITIAL_BUFFER_RECOVERY_POSITION_MS = 5_000L

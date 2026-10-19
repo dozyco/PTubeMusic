@@ -6,7 +6,6 @@
 package com.metrolist.music.utils
 
 import android.net.ConnectivityManager
-import android.net.Uri
 import androidx.media3.common.PlaybackException
 import com.metrolist.innertube.NewPipeExtractor
 import com.metrolist.innertube.YouTube
@@ -16,6 +15,8 @@ import com.metrolist.innertube.models.response.PlayerResponse
 import com.metrolist.innertube.strategy.ContentAwareFallbackStrategy
 import com.metrolist.innertube.strategy.ContentHints
 import com.metrolist.music.constants.AudioQuality
+import com.metrolist.music.playback.ForbiddenStreamDecider
+import com.metrolist.music.playback.StreamUrlTracker
 import com.metrolist.music.utils.YTPlayerUtils.MAIN_CLIENT
 import com.metrolist.music.utils.YTPlayerUtils.validateStatus
 import com.metrolist.music.utils.cipher.CipherDeobfuscator
@@ -28,6 +29,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -49,16 +52,42 @@ object YTPlayerUtils {
     // permanently pinning a video to fallback clients after a transient CDN failure.
     private val webRemixFailures = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
-    // "원본 URL이 n-변환 없이 유효" 판정이 연속 성공한 횟수. 이 판정은 곡이 아니라 player.js
-    // 세대에 따라 일정하므로, 스트릭이 차면 곡마다 하던 HEAD 검증을 생략한다(왕복 1회 절약).
-    // 403이 나거나 cipher 설정이 갱신되면 리셋해 다음 곡부터 다시 검증한다.
-    private val consecutiveValidOriginalUrls = java.util.concurrent.atomic.AtomicInteger(0)
-    private const val TRUSTED_VALID_STREAK = 3
-
     fun markWebRemixFailed(videoId: String) {
         webRemixFailures[videoId] = System.currentTimeMillis()
-        consecutiveValidOriginalUrls.set(0)
     }
+
+    // WEB_REMIX 가 거부된 곡을 5분 안에 다시 해석할 때는 메타데이터(라우드니스·재생 기록 URL 등)만 필요하므로
+    // 직전 WEB_REMIX 응답을 재사용해 인증 /player 1회를 아낀다(스트림은 폴백 클라이언트가 준다).
+    private const val MAIN_RESPONSE_MEMO_MAX = 16
+    private val mainResponseMemo =
+        object : LinkedHashMap<String, Pair<Long, PlayerResponse>>(MAIN_RESPONSE_MEMO_MAX, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, PlayerResponse>>) =
+                size > MAIN_RESPONSE_MEMO_MAX
+        }
+
+    private fun rememberMainResponse(videoId: String, response: PlayerResponse) {
+        if (response.playabilityStatus.status != "OK") return
+        synchronized(mainResponseMemo) { mainResponseMemo[videoId] = System.currentTimeMillis() to response }
+    }
+
+    private fun recentMainResponse(videoId: String): PlayerResponse? =
+        synchronized(mainResponseMemo) {
+            val (savedAt, response) = mainResponseMemo[videoId] ?: return@synchronized null
+            response.takeIf { System.currentTimeMillis() - savedAt in 0 until WEB_REMIX_FAILURE_TTL_MS }
+        }
+
+    // pot 을 붙인 WEB_REMIX URL 이 첫 요청부터 거부되고 pot 만 뺀 같은 URL 은 통과했으면(MusicService 가 알려 줌),
+    // 이 세션에서는 토큰이 거부 사유라는 뜻이다. 잠시 붙이지 않아 곡마다 헛요청이 1회씩 늘지 않게 한다.
+    private val streamPotSuppressedUntilMs = java.util.concurrent.atomic.AtomicLong(0)
+
+    fun suppressStreamPot(durationMs: Long) {
+        streamPotSuppressedUntilMs.set(System.currentTimeMillis() + durationMs)
+    }
+
+    /** pot 없는 URL 이 받던 도중 거부되는 등 pot 생략이 틀렸다는 증거가 나오면 바로 다시 붙인다. 억제 중이었으면 true. */
+    fun clearStreamPotSuppression(): Boolean = streamPotSuppressedUntilMs.getAndSet(0) > System.currentTimeMillis()
+
+    private fun streamPotSuppressed(): Boolean = System.currentTimeMillis() < streamPotSuppressedUntilMs.get()
 
     private fun hasRecentWebRemixFailure(videoId: String): Boolean {
         val failedAt = webRemixFailures[videoId] ?: return false
@@ -67,16 +96,6 @@ object YTPlayerUtils {
             return false
         }
         return true
-    }
-
-    /**
-     * Cleared when the cipher recovers (player config refreshed after a stream rejection): the
-     * prior WEB_REMIX failures were caused by the stale cipher, so let resolution try WEB_REMIX
-     * again instead of staying pinned to a lower fallback client for the rest of the process.
-     */
-    fun clearWebRemixFailures() {
-        webRemixFailures.clear()
-        consecutiveValidOriginalUrls.set(0)
     }
 
     // ── 봇 챌린지 서킷브레이커 ─────────────────────────────────────────────
@@ -134,7 +153,38 @@ object YTPlayerUtils {
      * 이 곡은 조각 단위(OTF) 오디오만 있고 범위 요청으로 받을 수 있는 포맷이 없다(새로 올라와 아직 처리 중인
      * 영상 등). 다시 해석해도 결과가 같으므로 재시도하지 말고 건너뛰어야 한다.
      */
-    class NoPlayableFormatException(videoId: String) : Exception("No ranged audio format (OTF only) for $videoId")
+    open class NoPlayableFormatException(
+        videoId: String,
+        message: String = "No ranged audio format (OTF only) for $videoId",
+    ) : Exception(message)
+
+    /**
+     * 24시간 Station 같은 라이브 방송. 범위 요청 오디오가 없어 이 앱으로는 틀 수 없고(HLS 미지원), 다른 클라이언트로
+     * 다시 물어도 같으므로 /player 를 더 보내지 않고 바로 건너뛴다.
+     * [ongoing] 은 지금 방송 중인 Station 으로 확정된 경우(오래 기억해도 된다). 공개 예정·진행 중 프리미어·끝난 직후
+     * 라이브는 곧 일반 영상이 될 수 있어 false 이고, 짧게만 기억한다.
+     */
+    class LiveStreamUnsupportedException(
+        val videoId: String,
+        hasHls: Boolean,
+        val ongoing: Boolean,
+    ) : NoPlayableFormatException(
+        videoId,
+        if (ongoing) {
+            "라이브 방송(Station)은 아직 재생할 수 없어 건너뜀: $videoId (hls=${if (hasHls) "Y" else "N"})"
+        } else {
+            "공개 예정·종료 직후 라이브라 지금은 재생할 수 없어 건너뜀: $videoId (hls=${if (hasHls) "Y" else "N"})"
+        },
+    )
+
+    private fun liveUnsupported(
+        videoId: String,
+        response: PlayerResponse,
+    ) = LiveStreamUnsupportedException(
+        videoId,
+        hasHls = response.streamingData?.hlsManifestUrl != null,
+        ongoing = LiveStreamDetection.isOngoingLive(response),
+    )
 
     private fun isOtfOnly(response: PlayerResponse): Boolean {
         val streaming = response.streamingData ?: return false
@@ -155,6 +205,8 @@ object YTPlayerUtils {
         val streamUserAgent: String? = null,
         val streamClient: String = "unknown",
         val streamHeaders: Map<String, String> = emptyMap(),
+        // URL 을 어떻게 만들었는지(pot·n·해독기·검증) — 진단과 재생 중 403 복구가 쓴다
+        val urlInfo: StreamUrlInfo? = null,
     )
     /**
      * Custom player response intended to use for playback.
@@ -167,6 +219,9 @@ object YTPlayerUtils {
         audioQuality: AudioQuality,
         connectivityManager: ConnectivityManager,
         contentHints: ContentHints = ContentHints(),
+        // pot 거부 안전망(ForbiddenRecoveringDataSource)이 없는 호출자(다운로드)는 false. 다운로드는 &range=0-clen 한 번의
+        // 요청으로 파일 전체를 받아 '나중 범위 요청 거부'를 겪지 않으므로 pot 이 얻는 게 없고, 거부되면 같은 URL 로 6번 재시도된다.
+        attachStreamPot: Boolean = true,
     ): Result<PlaybackData> = runCatching {
         // 봇 챌린지 쿨다운 중이면 네트워크 요청 없이 즉시 실패 (요청 폭주 방지)
         val botCooldownRemainingMs = botChallengeUntilMs.get() - System.currentTimeMillis()
@@ -215,14 +270,34 @@ object YTPlayerUtils {
             }
             stsDeferred.await() to poTokenDeferred.await()
         }
-        Timber.tag(logTag).d("Signature timestamp: ${signatureTimestamp.timestamp}")
+        Timber.tag(logTag).d("Signature timestamp: ${signatureTimestamp.timestamp} (${signatureTimestamp.plan.label})")
+        val stsPlan = signatureTimestamp.plan
 
-        // Try WEB_REMIX with signature timestamp and poToken (same as before)
-        Timber.tag(logTag).d("Attempting to get player response using MAIN_CLIENT: ${MAIN_CLIENT.clientName}")
-        val mainPlayerResponse = YouTube
-            .player(videoId, playlistId, MAIN_CLIENT, signatureTimestamp.timestamp, poToken?.playerRequestPoToken)
-            .onFailure { Timber.tag(logTag).w(it, "Metadata client failed; continuing with playback fallbacks") }
-            .getOrNull()
+        // WEB_REMIX 가 최근 거부된 곡이면 스트림은 폴백 클라이언트가 주므로, 메타데이터는 직전 응답을 재사용한다.
+        val memoizedMain = if (hasRecentWebRemixFailure(videoId)) recentMainResponse(videoId) else null
+        val mainPlayerResponse = memoizedMain?.also {
+            Timber.tag(logTag).d("Reusing recent ${MAIN_CLIENT.clientName} response for metadata (stream client excluded)")
+        } ?: run {
+            Timber.tag(logTag).d("Attempting to get player response using MAIN_CLIENT: ${MAIN_CLIENT.clientName}")
+            YouTube
+                .player(videoId, playlistId, MAIN_CLIENT, signatureTimestamp.timestamp, poToken?.playerRequestPoToken)
+                .onFailure { Timber.tag(logTag).w(it, "Metadata client failed; continuing with playback fallbacks") }
+                .getOrNull()
+                ?.also { rememberMainResponse(videoId, it) }
+        }
+
+        // 재생 중인 라이브(24시간 Station)는 어느 클라이언트도 범위 요청 오디오를 주지 않는다. 폴백 클라이언트
+        // 순회(/player 약 4회)와 yt-dlp 를 건너뛰고 바로 실패시킨다.
+        if (mainPlayerResponse != null && LiveStreamDetection.isUnplayableLive(mainPlayerResponse)) {
+            Timber.tag(TAG).w("Live stream (no ranged audio) — skipping fallback clients: $videoId")
+            throw liveUnsupported(videoId, mainPlayerResponse)
+        }
+        // 예정·오프라인 라이브는 어느 클라이언트도 스트림을 주지 않는다. 폴백 순회(/player 약 3~4회)와 yt-dlp 없이
+        // 건너뛰고, 곧 공개될 수 있으므로 짧게만 기억한다(ongoing=false).
+        if (mainPlayerResponse != null && mainPlayerResponse.playabilityStatus.status == "LIVE_STREAM_OFFLINE") {
+            Timber.tag(TAG).w("Scheduled/offline live (${mainPlayerResponse.playabilityStatus.reason}) — skipping fallback clients: $videoId")
+            throw LiveStreamUnsupportedException(videoId, hasHls = false, ongoing = false)
+        }
 
         // Debug uploaded track response
         if (isUploadedTrack || playlistId?.contains("MLPT") == true) {
@@ -288,8 +363,10 @@ object YTPlayerUtils {
         var bestFallbackClient: String? = null
         var bestFallbackUserAgent: String? = null
         var bestFallbackHeaders: Map<String, String> = emptyMap()
+        var bestFallbackInfo: StreamUrlInfo? = null
         var successClient: String? = null
         var successHeaders: Map<String, String> = emptyMap()
+        var urlInfo: StreamUrlInfo? = null
 
         val hasHighQuality = mainPlayerResponse?.streamingData?.adaptiveFormats?.any { it.audioQuality == "AUDIO_QUALITY_HIGH" } == true
 
@@ -299,7 +376,7 @@ object YTPlayerUtils {
             streamUrl = null
             streamExpiresInSeconds = null
             streamUserAgent = null
-            var streamAlreadyValidated = false
+            urlInfo = null
 
             // decide which client to use for streams and load its player response
             val disabledClientName = if (client.clientName == "TVHTML5_SIMPLY") {
@@ -327,6 +404,8 @@ object YTPlayerUtils {
                 continue
             }
 
+            // 연령 제한 곡의 폴백 클라이언트는 STS 를 보내지 않는다(더 빠름) — 진단에도 보낸 그대로 남긴다
+            val sentSts = if (client == MAIN_CLIENT || !wasOriginallyAgeRestricted) signatureTimestamp.timestamp else null
             if (client == MAIN_CLIENT) {
                 streamPlayerResponse = mainPlayerResponse
                 Timber.tag(logTag).d("Reusing response from metadata client: ${client.clientName}")
@@ -335,10 +414,8 @@ object YTPlayerUtils {
                 Timber.tag(logTag).d("Fetching player response for fallback client: ${client.clientName}")
                 // Only pass poToken for clients that support it
                 val clientPoToken = if (client.useWebPoTokens) poToken?.playerRequestPoToken else null
-                // Skip signature timestamp for age-restricted (faster), use it for normal content
-                val clientSigTimestamp = if (wasOriginallyAgeRestricted) null else signatureTimestamp.timestamp
                 streamPlayerResponse =
-                    YouTube.player(videoId, playlistId, client, clientSigTimestamp, clientPoToken)
+                    YouTube.player(videoId, playlistId, client, sentSts, clientPoToken)
                         .onFailure {
                             Timber.tag(logTag).e(it, "player() request FAILED for %s", client.clientName)
                         }.getOrNull()
@@ -347,6 +424,11 @@ object YTPlayerUtils {
             // process current client response
             if (streamPlayerResponse?.playabilityStatus?.status == "OK") {
                 Timber.tag(logTag).d("Player response status OK for client: ${client.clientName}")
+                // 폴백 클라이언트가 알려 준 라이브(메인 응답이 OK 가 아니어서 위에서 못 거른 것)도 남은 클라이언트 요청 없이 바로 건너뛴다
+                if (LiveStreamDetection.isUnplayableLive(streamPlayerResponse)) {
+                    Timber.tag(TAG).w("Live stream reported by ${client.clientName} — skipping remaining clients: $videoId")
+                    throw liveUnsupported(videoId, streamPlayerResponse)
+                }
                 videoDetails = videoDetails ?: streamPlayerResponse.videoDetails
                 playbackTracking = playbackTracking ?: streamPlayerResponse.playbackTracking
 
@@ -381,7 +463,8 @@ object YTPlayerUtils {
 
                 // 일반 경로(cipher/NewPipe 해독)를 먼저 시도한다. NewPipe 추출기가 최신이면
                 // WEB_REMIX의 고음질(itag 774) URL을 여기서 바로 얻는다.
-                streamUrl = findUrlOrNull(format, videoId, responseToUse, skipNewPipe = wasOriginallyAgeRestricted)
+                val decoded = findUrlOrNull(format, videoId, responseToUse, skipStreamInfo = wasOriginallyAgeRestricted, sts = stsPlan)
+                streamUrl = decoded?.url
 
                 if ((audioQuality == AudioQuality.HIGH || audioQuality == AudioQuality.VERY_HIGH)
                     && client == MAIN_CLIENT   // MAIN_CLIENT(WEB_REMIX) 시도일 때만 (v13.6.1 루프 구조 대응)
@@ -421,6 +504,13 @@ object YTPlayerUtils {
                             // 출처를 남겨야 이 URL 이 403/Source error 로 실패했을 때 WEB_REMIX(이 경로를
                             // 시도하는 클라이언트)가 실패 표시돼 다음 해석이 폴백 클라이언트로 넘어간다.
                             successClient = YTDLP_HQ_CLIENT
+                            urlInfo = StreamUrlInfo(
+                                decoder = StreamDecoder.YTDLP,
+                                nState = NParamState.EXTERNAL,
+                                hasPot = StreamUrlParams.has(ytdlpUrl, "pot"),
+                                validation = UrlValidation.NONE,
+                                sts = "ext", // yt-dlp 는 자기 STS 로 /player 를 받는다(앱 STS 와 무관)
+                            )
                             break
                         } else if (ytdlpUrl != null) {
                             Timber.tag(TAG).d("yt-dlp 결과(itag=${ytdlpDroidResult?.itag})가 기존 스트림(itag=${format.itag})보다 낫지 않음 → 기존 스트림 유지")
@@ -430,95 +520,54 @@ object YTPlayerUtils {
                     }
                 }
 
-                if (streamUrl == null) {
+                if (decoded == null) {
                     Timber.tag(logTag).d("Stream URL not found for format")
                     continue
                 }
 
-                // Apply n-transform for throttle parameter handling
                 val currentClient = client
+                val isMainClient = currentClient == MAIN_CLIENT
                 // 스트림 URL을 발급한 클라이언트의 UA를 재생 요청까지 전달(403 방지) — 우리 커스터마이징
                 streamUserAgent = currentClient.userAgent
-
+                val clientHeaders = currentClient.streamHeaders()
                 val musicVideoType = streamPlayerResponse.videoDetails?.musicVideoType
+                val isWebClient = currentClient.useWebPoTokens || currentClient.clientName in N_TRANSFORM_CLIENTS
+                val streamingPot = poToken?.streamingDataPoToken
 
-                Timber.tag(TAG).d("=== N-TRANSFORM DECISION ===")
-                Timber.tag(TAG).d("Content type analysis:")
-                Timber.tag(TAG).d("  musicVideoType: $musicVideoType")
-                Timber.tag(TAG).d("  isUploadedTrack (from playlistId): $isUploadedTrack")
-                Timber.tag(TAG).d("  wasOriginallyAgeRestricted: $wasOriginallyAgeRestricted")
-                Timber.tag(TAG).d("Client analysis:")
-                Timber.tag(TAG).d("  currentClient: ${currentClient.clientName}")
-                Timber.tag(TAG).d("  useWebPoTokens: ${currentClient.useWebPoTokens}")
-
-                // Apply n-transform and PoToken for web clients (WEB, WEB_REMIX, WEB_CREATOR, TVHTML5)
-                val needsNTransform = currentClient.useWebPoTokens ||
-                        currentClient.clientName in listOf("WEB", "WEB_REMIX", "WEB_CREATOR", "TVHTML5")
-
-                Timber.tag(TAG).d("N-transform decision:")
-                Timber.tag(TAG).d("  needsNTransform: $needsNTransform")
-                Timber.tag(TAG).d("  Reason: useWebPoTokens=${currentClient.useWebPoTokens}, " +
-                        "clientInList=${currentClient.clientName in listOf("WEB", "WEB_REMIX", "WEB_CREATOR", "TVHTML5")}")
-
-                if (needsNTransform) {
-                    // 로그인 + sts + PoToken으로 받은 WEB_REMIX URL은 대개 그대로 유효하며,
-                    // 잘못 계산된 n-변환이 오히려 403을 유발한다(2026-07 실측).
-                    // 원본 URL이 이미 유효하면 n-변환을 건너뛴다.
-                    //
-                    // 스트릭이 차 있으면(연속 TRUSTED_VALID_STREAK곡 유효) HEAD 검증 자체를 생략하고
-                    // 바로 재생으로 넘긴다. WEB_REMIX 한정 — 판단이 틀려도 ExoPlayer의 403 →
-                    // markWebRemixFailed 복구 경로가 받아주며, 그때 스트릭이 리셋된다.
-                    val trustOriginalUrl = currentClient == MAIN_CLIENT &&
-                        consecutiveValidOriginalUrls.get() >= TRUSTED_VALID_STREAK
-                    if (trustOriginalUrl) {
-                        Timber.tag(TAG).d("Skipping HEAD validation (valid-URL streak=${consecutiveValidOriginalUrls.get()})")
-                        streamAlreadyValidated = true
-                    } else if (validateStatus(streamUrl, currentClient.streamHeaders())) {
-                        Timber.tag(TAG).d("Original URL already valid — skipping n-transform")
-                        if (currentClient == MAIN_CLIENT) consecutiveValidOriginalUrls.incrementAndGet()
-                        streamAlreadyValidated = true
-                    } else try {
-                        if (currentClient == MAIN_CLIENT) consecutiveValidOriginalUrls.set(0)
-                        Timber.tag(TAG).d("Applying n-transform to stream URL...")
-                        Timber.tag(TAG).d("  Original URL length: ${streamUrl.length}")
-                        Timber.tag(TAG).d("  Original URL preview: ${streamUrl.take(100)}...")
-
-                        val originalUrl = streamUrl
-                        // NewPipe 추출기의 n-변환을 우선 사용 (player.js 갱신에 가장 잘 대응),
-                        // 실패 시 자체 WebView 방식(CipherDeobfuscator)으로 폴백.
-                        val newPipeTransformed = NewPipeExtractor.getUrlWithNTransformed(videoId, streamUrl)
-                        streamUrl = if (newPipeTransformed != null && newPipeTransformed != originalUrl) {
-                            Timber.tag(TAG).d("N-transform applied via NewPipe")
-                            newPipeTransformed
-                        } else {
-                            CipherDeobfuscator.transformNParamInUrl(streamUrl)
-                        }
-
-                        Timber.tag(TAG).d("  Transformed URL length: ${streamUrl.length}")
-                        Timber.tag(TAG).d("  URL changed: ${originalUrl != streamUrl}")
-
-                        // Append pot= parameter with streaming data poToken
-                        val needsPoToken = currentClient.useWebPoTokens && poToken?.streamingDataPoToken != null
-                        Timber.tag(TAG).d("PoToken decision:")
-                        Timber.tag(TAG).d("  needsPoToken: $needsPoToken")
-                        Timber.tag(TAG).d("  hasStreamingDataPoToken: ${poToken?.streamingDataPoToken != null}")
-
-                        if (needsPoToken) {
-                            Timber.tag(TAG).d("Appending pot= parameter to stream URL")
-                            val separator = if ("?" in streamUrl) "&" else "?"
-                            streamUrl = "${streamUrl}${separator}pot=${Uri.encode(poToken.streamingDataPoToken)}"
-                            Timber.tag(TAG).d("  Final URL length (with pot): ${streamUrl.length}")
-                        }
-                    } catch (e: kotlinx.coroutines.CancellationException) {
-                        throw e // request superseded/cancelled — abort cleanly, don't validate an un-transformed URL
-                    } catch (e: Exception) {
-                        Timber.tag(TAG).e(e, "N-transform or pot append failed: ${e.message}")
-                        Timber.tag(TAG).e("Stack trace: ${e.stackTraceToString().take(500)}")
-                        // Continue with original URL
-                    }
-                } else {
-                    Timber.tag(TAG).d("Skipping n-transform (not required for this client/content)")
+                // n 은 아직 변환되지 않았을 때만 정확히 한 번 변환하고(HEAD 결과와 무관), WEB_REMIX 에는 GVS PoToken 을
+                // 항상 붙인다(업스트림 InnerTubeX 와 같음). 토큰은 이미 병렬로 만들어 두었으므로 추가 요청은 없다.
+                val prepared = prepareStreamUrl(
+                    client = currentClient,
+                    decoded = decoded,
+                    videoId = videoId,
+                    sts = stsPlan,
+                    streamingPot = streamingPot,
+                    attachPot = isMainClient && attachStreamPot && !streamPotSuppressed(),
+                    stsLabel = stsPlan.sentLabel(sentSts),
+                )
+                streamUrl = prepared.url
+                var info = prepared.info
+                if (isMainClient && streamingPot == null) {
+                    Timber.tag(TAG).w("WEB_REMIX stream without PoToken (generation failed or no session): $videoId")
                 }
+
+                // 메인이 아닌 웹 클라이언트(WEB_CREATOR·TVHTML5 계열)는 예전처럼 원본 URL 을 HEAD 로 보고, 거부되면
+                // pot 을 붙인다(요청 수는 예전과 같은 최대 2회).
+                var secondaryHeadOk = false
+                var headRejectedUrl: String? = null
+                if (!isMainClient && isWebClient) {
+                    if (validateStatus(streamUrl, clientHeaders)) {
+                        secondaryHeadOk = true
+                        info = info.copy(validation = UrlValidation.HEAD_OK)
+                    } else {
+                        headRejectedUrl = streamUrl
+                    }
+                    if (!secondaryHeadOk && streamingPot != null && !info.hasPot) {
+                        streamUrl = StreamUrlParams.append(streamUrl, "pot", streamingPot)
+                        info = info.copy(hasPot = true)
+                    }
+                }
+                urlInfo = info
 
                 streamExpiresInSeconds = streamPlayerResponse.streamingData?.expiresInSeconds
                 if (streamExpiresInSeconds == null) {
@@ -558,7 +607,8 @@ object YTPlayerUtils {
                         bestFallbackResponse = streamPlayerResponse
                         bestFallbackClient = currentClient.clientName
                         bestFallbackUserAgent = currentClient.userAgent
-                        bestFallbackHeaders = currentClient.streamHeaders()
+                        bestFallbackHeaders = clientHeaders
+                        bestFallbackInfo = info
                     }
                     continue
                 }
@@ -569,37 +619,44 @@ object YTPlayerUtils {
                     Timber.tag(TAG)
                         .i("Playback: client=${currentClient.clientName}, videoId=$videoId")
                     successClient = currentClient.clientName
-                    successHeaders = currentClient.streamHeaders()
+                    successHeaders = clientHeaders
                     break
                 }
 
-                // WEB_REMIX authenticated CDN URLs can 403 on HEAD yet serve fine on the byte-range
-                // GET that ExoPlayer makes. Skip HEAD validation for the main client and let ExoPlayer
-                // try directly. WEB_REMIX streams that recently failed are filtered out of the client
-                // order before this point. UGC/podcast URLs are still validated (they 403 more often).
-                // Saves a validateStatus round-trip per resolve.
+                // WEB_REMIX 는 HEAD 를 하지 않는다. HEAD 200 이 뒤 범위 요청의 성공을 보장하지 않고(2026-10 실측),
+                // 첫 요청 403 은 MusicService 의 즉시 실패 정책과 pot 제거 재시도가 빠르게 받아 준다.
+                // UGC/팟캐스트 URL 은 403 이 더 잦아 계속 검증한다.
                 val isUgcOrPodcast = musicVideoType == "MUSIC_VIDEO_TYPE_UGC" ||
                     musicVideoType?.contains("PODCAST") == true ||
                     musicVideoType == null
 
-                if (currentClient.clientName == "WEB_REMIX" &&
-                    !isUgcOrPodcast
-                ) {
+                if (isMainClient && !isUgcOrPodcast) {
                     Timber.tag(logTag).d("WEB_REMIX — skipping HEAD validation, letting ExoPlayer try directly")
                     Timber.tag(TAG).i("Playback: client=${currentClient.clientName}, videoId=$videoId")
+                    urlInfo = info.copy(validation = UrlValidation.SKIPPED)
                     successClient = currentClient.clientName
-                    successHeaders = currentClient.streamHeaders()
+                    successHeaders = clientHeaders
                     break
                 }
 
-                // n-변환 스킵 판정에서 이미 검증됐으면 같은 URL을 다시 HEAD로 검증하지 않는다 (~1.5초 절약)
-                if (streamAlreadyValidated || validateStatus(streamUrl, currentClient.streamHeaders())) {
+                // 검증: WEB_REMIX(UGC 등)는 pot 이 거부 사유일 수 있어 실패하면 pot 만 뺀 URL 을 한 번 더 본다.
+                val validatedUrl = when {
+                    secondaryHeadOk -> streamUrl
+                    streamUrl == headRejectedUrl -> null // 같은 URL 을 HEAD 로 두 번 보지 않는다
+                    validateStatus(streamUrl, clientHeaders) -> streamUrl
+                    isMainClient && info.hasPot ->
+                        StreamUrlParams.remove(streamUrl, "pot").takeIf { validateStatus(it, clientHeaders) }
+                    else -> null
+                }
+                if (validatedUrl != null) {
                     // working stream found
+                    streamUrl = validatedUrl
+                    urlInfo = info.copy(hasPot = StreamUrlParams.has(validatedUrl, "pot"), validation = UrlValidation.HEAD_OK)
                     Timber.tag(logTag).d("Stream validated successfully with client: ${currentClient.clientName}")
                     // Log for release builds
                     Timber.tag(TAG).i("Playback: client=${currentClient.clientName}, videoId=$videoId")
                     successClient = currentClient.clientName
-                    successHeaders = currentClient.streamHeaders()
+                    successHeaders = clientHeaders
                     break
                 } else {
                     Timber.tag(logTag).d("Stream validation failed for client: ${currentClient.clientName}")
@@ -609,10 +666,11 @@ object YTPlayerUtils {
                     // re-fetch its config (rate-limited, off this coroutine); if it changes, the
                     // cipher rebuilds its WebView and the next resolution returns to this client — no
                     // app restart. This is what covers WEB_CREATOR/TVHTML5/WEB-only users.
-                    if (needsNTransform) {
-                        cipherRefreshScope.launch {
-                            if (CipherDeobfuscator.onStreamRejected()) clearWebRemixFailures()
-                        }
+                    if (isWebClient) {
+                        // 설정표가 바뀌어도 WEB_REMIX 제외 기록은 지우지 않는다. 바뀜 여부는 표 전체 기준이라 이번 거부와
+                        // 무관하고, 곡 중간 403(cipher 무관)으로 제외된 곡까지 다시 열려 새 /player + 403 재시도를 낭비한다
+                        // (MusicService 와 같은 정책, 차량 리포트 06:58). 제외는 5분 TTL 로 저절로 풀린다.
+                        cipherRefreshScope.launch { CipherDeobfuscator.onStreamRejected() }
                     }
                 }
             } else {
@@ -638,6 +696,7 @@ object YTPlayerUtils {
             successHeaders = bestFallbackHeaders
             // 폴백 스트림을 채택하면 UA도 해당 클라이언트의 것으로 맞춘다
             streamUserAgent = bestFallbackUserAgent
+            urlInfo = bestFallbackInfo
         }
 
         // ── 최후 yt-dlp 폴백 ──────────────────────────────────────────────
@@ -676,6 +735,13 @@ object YTPlayerUtils {
                     streamExpiresInSeconds = referenceResponse.streamingData?.expiresInSeconds ?: 21540
                     streamPlayerResponse = referenceResponse
                     successClient = "ytdlp"
+                    urlInfo = StreamUrlInfo(
+                        decoder = StreamDecoder.YTDLP,
+                        nState = NParamState.EXTERNAL,
+                        hasPot = StreamUrlParams.has(lastResortUrl, "pot"),
+                        validation = UrlValidation.NONE,
+                        sts = "ext", // yt-dlp 는 자기 STS 로 /player 를 받는다(앱 STS 와 무관)
+                    )
                 } else {
                     Timber.tag(TAG).w("최후 yt-dlp 폴백도 실패 (url=${lastResortUrl != null}, format=${lastResortFormat != null})")
                 }
@@ -687,6 +753,13 @@ object YTPlayerUtils {
         // 라이브 방송·처리 중인 영상처럼 조각 전송(OTF/HLS)만 있는 곡은 이 앱의 범위 요청 재생으로는
         // 틀 수 없다. 다시 해석해도 같으므로 전용 예외로 알려 재시도 없이 건너뛰게 한다.
         if (format == null) {
+            // 메인 응답이 OK 가 아니어서 위에서 못 거른 라이브도 여기서 라이브로 알린다(다음 선택 때 네트워크 없이 건너뛰게).
+            // 오래 기억하는 것은 OK 응답으로 방송 중임이 확정된 Station 뿐이고, 예정·종료 직후 라이브는 짧게만 기억한다.
+            val responses = listOfNotNull(mainPlayerResponse, streamPlayerResponse)
+            responses.firstOrNull { LiveStreamDetection.isUnplayableLive(it) }
+                ?.let { throw liveUnsupported(videoId, it) }
+            responses.firstOrNull { LiveStreamDetection.isOfflineLive(it) }
+                ?.let { throw LiveStreamUnsupportedException(videoId, it.streamingData?.hlsManifestUrl != null, ongoing = false) }
             val reference = streamPlayerResponse ?: mainPlayerResponse
             if (reference != null && isOtfOnly(reference)) throw NoPlayableFormatException(videoId)
         }
@@ -748,6 +821,7 @@ object YTPlayerUtils {
             streamUserAgent,
             streamClient = successClient ?: "unknown",
             streamHeaders = successHeaders,
+            urlInfo = urlInfo,
         )
     }.onFailure { e ->
         println("[PLAYBACK_DEBUG] EXCEPTION during playback for videoId=$videoId: ${e::class.simpleName}: ${e.message}")
@@ -913,21 +987,16 @@ object YTPlayerUtils {
                 .url(url)
 
             // googlevideo는 URL 발급 클라이언트와 헤더(UA·Origin·Referer)가 다르면 403을 줄 수 있으므로
-            // 해당 클라이언트의 헤더로 검증한다.
+            // 해당 클라이언트의 헤더로 검증한다. 계정 쿠키는 싣지 않는다 — 스트림 URL 은 서명으로 인증되고
+            // 실제 재생 요청도 쿠키 없이 나가므로, 쿠키는 googlevideo 에 계정만 이어 붙일 뿐이다.
             requestHeaders.forEach { (name, value) ->
                 requestBuilder.header(name, value)
             }
 
-            // Add authentication cookie for privately owned tracks
-            YouTube.cookie?.let { cookie ->
-                requestBuilder.addHeader("Cookie", cookie)
-                println("[PLAYBACK_DEBUG] Added cookie to validation request")
+            return httpClient.newCall(requestBuilder.build()).execute().use { response ->
+                Timber.tag(logTag).d("Stream URL validation result: ${if (response.isSuccessful) "Success" else "Failed"} (${response.code})")
+                response.isSuccessful
             }
-
-            val response = httpClient.newCall(requestBuilder.build()).execute()
-            val isSuccessful = response.isSuccessful
-            Timber.tag(logTag).d("Stream URL validation result: ${if (isSuccessful) "Success" else "Failed"} (${response.code})")
-            return isSuccessful
         } catch (e: Exception) {
             Timber.tag(logTag).e(e, "Stream URL validation failed with exception")
             reportException(e)
@@ -959,25 +1028,24 @@ object YTPlayerUtils {
             }
         }
 
-    data class SignatureTimestampResult(
+    internal data class SignatureTimestampResult(
         val timestamp: Int?,
-        val isAgeRestricted: Boolean
+        val isAgeRestricted: Boolean,
+        val plan: StsPlan = StsPlan(cipherSts = null, newPipeSts = timestamp),
     )
 
     private suspend fun getSignatureTimestampOrNull(videoId: String): SignatureTimestampResult {
         Timber.tag(logTag).d("Getting signature timestamp for videoId: $videoId")
 
-        // Prefer the STS of the player the cipher actually deciphers with. The STS decides which
-        // player generation YouTube mints the signatureCipher for; during A/B rollouts NewPipe's
-        // independently fetched player can be a DIFFERENT generation, and a sig minted for one
-        // player but deciphered by another 403s on the CDN. NewPipe is kept for age-restriction
-        // detection and as the STS source only when the cipher player fetch fails.
+        // 보내는 STS 는 실제로 서명을 푸는 해독기의 것이어야 한다(세대가 다르면 서명이 틀려 CDN 이 403).
+        // NewPipe 가 1순위 해독기이므로 NewPipe STS 를 보내고, 자체 cipher 는 같은 세대일 때만 서명 폴백으로 쓴다
+        // (StsPlan). NewPipe STS 가 없으면 cipher STS 를 보내고 cipher 로만 푼다.
         // 두 STS 조회는 서로 독립 — 병렬로 실행해 로딩을 줄인다.
-        val (cipherSts, result) = coroutineScope {
+        val (cipher, result) = coroutineScope {
             val cipherDeferred = async(Dispatchers.IO) {
                 try {
                     CipherDeobfuscator.signatureTimestamp()
-                        ?.also { Timber.tag(logTag).d("Signature timestamp from cipher player: $it") }
+                        ?.also { Timber.tag(logTag).d("Signature timestamp from cipher player: ${it.sts} (player ${it.playerHash})") }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e // cooperative cancellation: don't swallow, let the playback coroutine unwind
                 } catch (e: Exception) {
@@ -990,11 +1058,12 @@ object YTPlayerUtils {
             }
             cipherDeferred.await() to newPipeDeferred.await()
         }
+        val cipherSts = cipher?.sts
         return result.fold(
             onSuccess = { timestamp ->
-                val chosen = cipherSts ?: timestamp
-                Timber.tag(logTag).d("Signature timestamp resolved: cipher=$cipherSts newpipe=$timestamp -> using $chosen")
-                SignatureTimestampResult(chosen, isAgeRestricted = false)
+                val plan = StsPlan(cipherSts = cipherSts, newPipeSts = timestamp, cipherPlayerHash = cipher?.playerHash)
+                Timber.tag(logTag).d("Signature timestamp resolved: cipher=$cipherSts newpipe=$timestamp -> using ${plan.chosen} (${plan.label})")
+                SignatureTimestampResult(plan.chosen, isAgeRestricted = false, plan = plan)
             },
             onFailure = { error ->
                 val isAgeRestricted = error.message?.contains("age-restricted", ignoreCase = true) == true ||
@@ -1015,9 +1084,88 @@ object YTPlayerUtils {
                     }
                 }
                 // The cipher player's STS is exactly the one the cipher will decipher with.
+                val plan = StsPlan(cipherSts = cipherSts, newPipeSts = null, cipherPlayerHash = cipher?.playerHash)
                 Timber.tag(logTag).d("Signature timestamp resolved: cipher=$cipherSts (NewPipe failed)")
-                SignatureTimestampResult(cipherSts, isAgeRestricted)
+                SignatureTimestampResult(plan.chosen, isAgeRestricted, plan = plan)
             }
+        )
+    }
+
+    /** 해독한 URL 과 그 URL 을 만든 해독기. [nDone] 이면 n 은 이미 변환돼 있어 다시 손대지 않는다. */
+    private data class DecodedUrl(
+        val url: String,
+        val decoder: StreamDecoder,
+        val nDone: Boolean,
+    )
+
+    private data class PreparedStreamUrl(
+        val url: String,
+        val info: StreamUrlInfo,
+    )
+
+    // n(스로틀 파라미터) 변환이 필요한 웹 계열 클라이언트. useWebPoTokens 클라이언트도 포함한다.
+    private val N_TRANSFORM_CLIENTS = setOf("WEB", "WEB_REMIX", "WEB_CREATOR", "TVHTML5")
+
+    /**
+     * 해독한 URL 을 재생용으로 다듬는다. n 은 아직 변환되지 않았을 때만 정확히 한 번 변환하고(보낸 STS 와 같은
+     * 세대의 해독기로 — 가능하면 로컬 cipher), [attachPot] 이면 GVS PoToken(videoId 바인딩)을 붙인다.
+     * 네트워크 검증(HEAD)은 하지 않는다.
+     */
+    private suspend fun prepareStreamUrl(
+        client: YouTubeClient,
+        decoded: DecodedUrl,
+        videoId: String,
+        sts: StsPlan,
+        streamingPot: String?,
+        attachPot: Boolean,
+        // 진단용: 이 클라이언트 요청에 실제로 보낸 STS 기준 라벨(보내지 않았으면 none)
+        stsLabel: String = sts.label,
+    ): PreparedStreamUrl {
+        var url = decoded.url
+        val originalN = StreamUrlParams.get(url, "n")
+        val needsN = client.useWebPoTokens || client.clientName in N_TRANSFORM_CLIENTS
+        val nState = when {
+            originalN == null -> NParamState.NONE
+            decoded.nDone ->
+                if (decoded.decoder == StreamDecoder.NEWPIPE) NParamState.NEWPIPE else NParamState.EXTERNAL
+            !needsN -> NParamState.RAW
+            else -> {
+                val viaCipher = sts.cipherMatchesSent
+                val transformed =
+                    try {
+                        if (viaCipher) {
+                            CipherDeobfuscator.transformNParamInUrl(url, sts.cipherPlayerHash)
+                        } else {
+                            NewPipeExtractor.getUrlWithNTransformed(videoId, url) ?: url
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Timber.tag(TAG).e(e, "n-transform failed: ${e.message}")
+                        url
+                    }
+                val newN = StreamUrlParams.get(transformed, "n")
+                if (newN != null && newN != originalN) {
+                    url = transformed
+                    if (viaCipher) NParamState.CIPHER_ONCE else NParamState.NEWPIPE_ONCE
+                } else {
+                    Timber.tag(TAG).w("n-transform left n unchanged (${decoded.decoder.label}) — using raw n")
+                    NParamState.RAW
+                }
+            }
+        }
+        if (attachPot && streamingPot != null && !StreamUrlParams.has(url, "pot")) {
+            url = StreamUrlParams.append(url, "pot", streamingPot)
+        }
+        return PreparedStreamUrl(
+            url = url,
+            info = StreamUrlInfo(
+                decoder = decoded.decoder,
+                nState = nState,
+                hasPot = StreamUrlParams.has(url, "pot"),
+                validation = UrlValidation.NONE,
+                sts = stsLabel,
+            ),
         )
     }
 
@@ -1025,41 +1173,45 @@ object YTPlayerUtils {
         format: PlayerResponse.StreamingData.Format,
         videoId: String,
         playerResponse: PlayerResponse,
-        skipNewPipe: Boolean = false
-    ): String? {
-        Timber.tag(logTag).d("Finding stream URL for format: ${format.mimeType}, videoId: $videoId, skipNewPipe: $skipNewPipe")
+        skipStreamInfo: Boolean,
+        sts: StsPlan,
+    ): DecodedUrl? {
+        Timber.tag(logTag).d("Finding stream URL for format: ${format.mimeType}, videoId: $videoId, skipStreamInfo: $skipStreamInfo")
 
         // First check if format already has a URL
         if (!format.url.isNullOrEmpty()) {
             Timber.tag(logTag).d("Using URL from format directly")
-            return format.url
+            return DecodedUrl(format.url!!, StreamDecoder.DIRECT, nDone = false)
         }
 
         // NewPipe 서명 해독을 먼저 시도 — 최신 추출기가 새 player.js에 가장 잘 대응하고,
         // 자체 WebView 방식(CipherDeobfuscator)은 실패 시 매번 ~1초를 낭비하므로 폴백으로 내린다.
         // 인증이 필요 없고 player.js의 cipher 알고리즘만 적용하므로 비공개 트랙에도 안전하다.
-        val deobfuscatedUrl = NewPipeExtractor.getStreamUrl(format, videoId)
-        if (deobfuscatedUrl != null) {
-            Timber.tag(logTag).d("Stream URL obtained via NewPipe deobfuscation")
-            return deobfuscatedUrl
+        // 보낸 STS 와 세대가 다른 해독기로는 풀지 않는다(StsPlan).
+        if (sts.allowNewPipeSignature) {
+            NewPipeExtractor.getDecipheredStreamUrl(format, videoId)?.let {
+                Timber.tag(logTag).d("Stream URL obtained via NewPipe deobfuscation (nTransformed=${it.nTransformed})")
+                return DecodedUrl(it.url, StreamDecoder.NEWPIPE, nDone = it.nTransformed)
+            }
         }
 
         // Fallback: custom cipher deobfuscation for signatureCipher formats
         val signatureCipher = format.signatureCipher ?: format.cipher
-        if (!signatureCipher.isNullOrEmpty()) {
+        if (sts.allowCipherSignature && !signatureCipher.isNullOrEmpty()) {
             Timber.tag(logTag).d("NewPipe failed; trying custom cipher deobfuscation")
-            val customDeobfuscatedUrl = CipherDeobfuscator.deobfuscateStreamUrl(signatureCipher, videoId)
+            val customDeobfuscatedUrl = CipherDeobfuscator.deobfuscateStreamUrl(signatureCipher, videoId, sts.cipherPlayerHash)
             if (customDeobfuscatedUrl != null) {
                 Timber.tag(logTag).d("Stream URL obtained via custom cipher deobfuscation")
-                return customDeobfuscatedUrl
+                return DecodedUrl(customDeobfuscatedUrl, StreamDecoder.CIPHER, nDone = false)
             }
             Timber.tag(logTag).d("Custom cipher deobfuscation failed")
         }
 
         // Skip StreamInfo fallback for age-restricted or private content
-        // (StreamInfo fetch may fail without auth for these)
-        if (skipNewPipe) {
-            Timber.tag(logTag).d("Skipping StreamInfo fallback for age-restricted/private content")
+        // (StreamInfo fetch may fail without auth for these). 서명 해독기가 보낸 STS 와 세대가 달라 막힌 경우도
+        // StreamInfo(watch 페이지 + /player 여러 번)로 가지 않고 다음 클라이언트로 넘긴다 — 요청을 늘리지 않기 위함.
+        if (skipStreamInfo || (!sts.allowCipherSignature && !signatureCipher.isNullOrEmpty())) {
+            Timber.tag(logTag).d("Skipping StreamInfo fallback")
             return null
         }
 
@@ -1070,7 +1222,7 @@ object YTPlayerUtils {
             val streamUrl = streamUrls.find { it.first == format.itag }?.second
             if (streamUrl != null) {
                 Timber.tag(logTag).d("Stream URL obtained from StreamInfo")
-                return streamUrl
+                return DecodedUrl(streamUrl, StreamDecoder.STREAMINFO, nDone = true)
             }
 
             // If exact itag not found, try to find any audio stream
@@ -1082,12 +1234,88 @@ object YTPlayerUtils {
 
             if (audioStream != null) {
                 Timber.tag(logTag).d("Audio stream URL obtained from StreamInfo (different itag)")
-                return audioStream
+                return DecodedUrl(audioStream, StreamDecoder.STREAMINFO, nDone = true)
             }
         }
 
         Timber.tag(logTag).e("Failed to get stream URL")
         return null
+    }
+
+    /**
+     * 재생 중(이미 데이터를 받던) WEB_REMIX URL 이 403/410 으로 거부됐을 때, 받던 파일([expected]: itag·길이·lmt)과
+     * 같은 새 URL 만 다시 받는다. /player 는 WEB_REMIX 1회뿐이고(폴백 클라이언트·yt-dlp·StreamInfo·HEAD 없음),
+     * 호출한 쪽이 같은 바이트 위치에서 이어 받는다. 봇 챌린지 쿨다운 중이면 요청하지 않는다.
+     * [onPlayerRequest] 는 /player 를 실제로 보내기 직전에 불린다(보내기 전에 취소되면 예산을 돌려주려고).
+     */
+    internal suspend fun refreshSameFormat(
+        videoId: String,
+        expected: StreamUrlTracker.Meta,
+        onPlayerRequest: () -> Unit = {},
+    ): Result<PlaybackData> = runCatching {
+        check(botChallengeUntilMs.get() <= System.currentTimeMillis()) { "bot challenge cooldown" }
+        check(MAIN_CLIENT.clientName !in disabledStreamClients) { "WEB_REMIX disabled" }
+
+        val sessionId = YouTube.visitorData?.takeIf { YouTube.isValidVisitorData(it) }
+        val (signatureTimestamp, poToken) = coroutineScope {
+            val stsDeferred = async(Dispatchers.IO) { getSignatureTimestampOrNull(videoId) }
+            val poTokenDeferred = async(Dispatchers.IO) {
+                if (MAIN_CLIENT.useWebPoTokens && sessionId != null) {
+                    try {
+                        poTokenGenerator.getWebClientPoToken(videoId, sessionId)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Timber.tag(logTag).e(e, "PoToken generation failed: ${e.message}")
+                        null
+                    }
+                } else {
+                    null
+                }
+            }
+            stsDeferred.await() to poTokenDeferred.await()
+        }
+        currentCoroutineContext().ensureActive()
+        onPlayerRequest()
+        val response = YouTube
+            .player(videoId, null, MAIN_CLIENT, signatureTimestamp.timestamp, poToken?.playerRequestPoToken)
+            .getOrThrow()
+        val status = response.playabilityStatus
+        if (status.status != "OK") {
+            if (isBotChallengeReason(status.reason)) {
+                botChallengeUntilMs.set(System.currentTimeMillis() + BOT_CHALLENGE_COOLDOWN_MS)
+            }
+            throw PlaybackException(status.reason, null, PlaybackException.ERROR_CODE_REMOTE_ERROR)
+        }
+        rememberMainResponse(videoId, response)
+        // 같은 itag 라도 더빙 트랙·DRC 변형이 여럿 올 수 있다. 받던 파일과 같은 것만 고르고, 없으면 해독 전에 끝낸다.
+        val itag = expected.itag
+        val sameItag = response.streamingData?.adaptiveFormats.orEmpty().filter { it.itag == itag }
+        if (sameItag.isEmpty()) error("itag $itag not offered")
+        val format = ForbiddenStreamDecider.pickSameFile(expected, sameItag, { it.itag }, { it.contentLength }, { it.lastModified })
+            ?: error("itag $itag 같은 파일 없음 (clen=${expected.contentLength}, 후보 ${sameItag.map { it.contentLength }})")
+        val decoded = findUrlOrNull(format, videoId, response, skipStreamInfo = true, sts = signatureTimestamp.plan)
+            ?: error("could not decipher itag $itag")
+        val prepared = prepareStreamUrl(
+            client = MAIN_CLIENT,
+            decoded = decoded,
+            videoId = videoId,
+            sts = signatureTimestamp.plan,
+            streamingPot = poToken?.streamingDataPoToken,
+            attachPot = !streamPotSuppressed(),
+        )
+        PlaybackData(
+            audioConfig = response.playerConfig?.audioConfig,
+            videoDetails = response.videoDetails,
+            playbackTracking = response.playbackTracking,
+            format = format,
+            streamUrl = prepared.url,
+            streamExpiresInSeconds = response.streamingData?.expiresInSeconds ?: 21540,
+            streamUserAgent = MAIN_CLIENT.userAgent,
+            streamClient = MAIN_CLIENT.clientName,
+            streamHeaders = MAIN_CLIENT.streamHeaders(),
+            urlInfo = prepared.info,
+        )
     }
 
     fun forceRefreshForVideo(videoId: String) {

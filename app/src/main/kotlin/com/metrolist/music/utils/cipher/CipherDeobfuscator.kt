@@ -3,6 +3,7 @@ package com.metrolist.music.utils.cipher
 import android.content.Context
 import android.net.Uri
 import android.os.SystemClock
+import com.metrolist.music.utils.canReuseCipherWebView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -67,14 +68,21 @@ object CipherDeobfuscator {
     // Guarded by deobfuscateMutex.
     private val rendererRecoveryPolicy = RendererRecoveryPolicy()
 
+    /** 보낼 STS 와 그 STS 를 낸 player.js 해시. 해독은 반드시 이 해시의 WebView 로 해야 서명·n 이 맞는다. */
+    data class CipherSts(
+        val sts: Int,
+        val playerHash: String,
+    )
+
     /**
      * SignatureTimestamp of the player JS this cipher actually deciphers with, fetching (or
      * reusing the cached) player JS if needed. API callers must send THIS value in the
      * /player request: during A/B rollouts other sources (e.g. NewPipe's own player fetch)
      * can land on a different player generation, and a sig minted for one player but
      * deciphered by another produces a URL the CDN 403s.
+     * STS 를 낸 player 해시도 함께 돌려줘, 해독은 반드시 그 player 로 만든 WebView 로 하게 한다.
      */
-    suspend fun signatureTimestamp(): Int? {
+    suspend fun signatureTimestamp(): CipherSts? {
         Timber.tag(TAG).d("Resolving cipher player signatureTimestamp...")
         val (playerJs, hash) = PlayerJsFetcher.getPlayerJs(forceRefresh = false) ?: run {
             Timber.tag(TAG).w("signatureTimestamp: could not fetch player JS")
@@ -82,7 +90,7 @@ object CipherDeobfuscator {
         }
         val sts = FunctionNameExtractor.extractSignatureTimestamp(playerJs, hash)
         Timber.tag(TAG).d("Cipher player STS (hash=$hash): $sts")
-        return sts
+        return sts?.let { CipherSts(it, hash) }
     }
 
     /**
@@ -113,10 +121,17 @@ object CipherDeobfuscator {
      * - url: The base stream URL
      *
      * Returns the full URL with deobfuscated signature, or null if failed.
+     *
+     * [expectedPlayerHash]: /player 에 보낸 STS 를 낸 player. 주어지면 그 player 로 만든 WebView 로만 해독한다
+     * (다른 player 로 풀면 서명이 틀려 첫 요청부터 403).
      */
-    suspend fun deobfuscateStreamUrl(signatureCipher: String, videoId: String): String? = deobfuscateMutex.withLock {
+    suspend fun deobfuscateStreamUrl(
+        signatureCipher: String,
+        videoId: String,
+        expectedPlayerHash: String? = null,
+    ): String? = deobfuscateMutex.withLock {
         try {
-            deobfuscateInternal(signatureCipher, videoId, isRetry = false)
+            deobfuscateInternal(signatureCipher, videoId, isRetry = false, expectedPlayerHash)
                 ?.also { rendererRecoveryPolicy.onSuccess() }
         } catch (e: CancellationException) {
             throw e // request superseded/cancelled — propagate, don't treat as a decipher failure
@@ -130,7 +145,7 @@ object CipherDeobfuscator {
             try {
                 PlayerJsFetcher.invalidateCache()
                 closeWebView()
-                deobfuscateInternal(signatureCipher, videoId, isRetry = true)
+                deobfuscateInternal(signatureCipher, videoId, isRetry = true, expectedPlayerHash)
                     ?.also { rendererRecoveryPolicy.onSuccess() }
             } catch (retryE: CancellationException) {
                 throw retryE
@@ -155,7 +170,12 @@ object CipherDeobfuscator {
      */
     suspend fun onStreamRejected(): Boolean = PlayerConfigStore.refreshAfterStreamRejection(currentPlayerHash)
 
-    private suspend fun deobfuscateInternal(signatureCipher: String, videoId: String, isRetry: Boolean): String? {
+    private suspend fun deobfuscateInternal(
+        signatureCipher: String,
+        videoId: String,
+        isRetry: Boolean,
+        expectedPlayerHash: String?,
+    ): String? {
         Timber.tag(TAG).d("deobfuscateInternal: videoId=$videoId, isRetry=$isRetry")
 
         // Parse the signatureCipher query string
@@ -174,7 +194,7 @@ object CipherDeobfuscator {
             return null
         }
 
-        val webView = getOrCreateWebView(forceRefresh = isRetry)
+        val webView = getOrCreateWebView(forceRefresh = isRetry, expectedPlayerHash = expectedPlayerHash)
         if (webView == null) {
             Timber.tag(TAG).e("Failed to get/create CipherWebView")
             return null
@@ -204,8 +224,13 @@ object CipherDeobfuscator {
      *
      * IMPORTANT: This must be called for WEB_REMIX, WEB, WEB_CREATOR, TVHTML5 clients
      * and for privately owned tracks (uploaded songs).
+     *
+     * [expectedPlayerHash]: [deobfuscateStreamUrl] 과 같다 — 다른 player 의 WebView 뿐이면 URL 을 그대로 돌려준다.
      */
-    suspend fun transformNParamInUrl(url: String): String = deobfuscateMutex.withLock {
+    suspend fun transformNParamInUrl(
+        url: String,
+        expectedPlayerHash: String? = null,
+    ): String = deobfuscateMutex.withLock {
         // Hold the same mutex as deobfuscateStreamUrl/prewarm: the shared CipherWebView has
         // single-shot continuation slots, so sig deciphering, n-transform, and warm-up must never
         // touch it concurrently (concurrent calls would clobber each other's WebView state).
@@ -214,7 +239,7 @@ object CipherDeobfuscator {
         Timber.tag(TAG).d("Input URL preview: ${url.take(100)}...")
 
         try {
-            transformNInternal(url)
+            transformNInternal(url, expectedPlayerHash)
         } catch (e: CancellationException) {
             throw e // request superseded/cancelled — propagate rather than masking as a no-op transform
         } catch (e: CipherRendererGoneException) {
@@ -226,7 +251,10 @@ object CipherDeobfuscator {
         }
     }
 
-    private suspend fun transformNInternal(url: String): String {
+    private suspend fun transformNInternal(
+        url: String,
+        expectedPlayerHash: String?,
+    ): String {
         // Extract the 'n' parameter value from the URL
         val nMatch = Regex("[?&]n=([^&]+)").find(url)
         if (nMatch == null) {
@@ -240,7 +268,7 @@ object CipherDeobfuscator {
         Timber.tag(TAG).d("  encoded: $nValueEncoded")
         Timber.tag(TAG).d("  decoded: $nValue")
 
-        val webView = getOrCreateWebView(forceRefresh = false)
+        val webView = getOrCreateWebView(forceRefresh = false, expectedPlayerHash = expectedPlayerHash)
         if (webView == null) {
             Timber.tag(TAG).e("Failed to get CipherWebView for n-transform")
             return url
@@ -288,8 +316,16 @@ object CipherDeobfuscator {
         closeWebView()
     }
 
-    private suspend fun getOrCreateWebView(forceRefresh: Boolean): CipherWebView? {
-        Timber.tag(TAG).d("getOrCreateWebView: forceRefresh=$forceRefresh, existing=${cipherWebView != null}")
+    /**
+     * [expectedPlayerHash] 가 있으면 그 player 로 만든 WebView 만 돌려준다. 지금 WebView 가 다른 player 면 다시 만들고
+     * (STS 를 막 읽은 캐시의 player.js 라 네트워크를 쓰지 않는다), 다시 만들어도 다르면(그사이 캐시 만료·강제 갱신)
+     * WebView 는 그대로 두고 null 을 돌려줘 해독하지 않는다 — 보낸 STS 와 어긋난 URL 을 만들지 않기 위함.
+     */
+    private suspend fun getOrCreateWebView(
+        forceRefresh: Boolean,
+        expectedPlayerHash: String? = null,
+    ): CipherWebView? {
+        Timber.tag(TAG).d("getOrCreateWebView: forceRefresh=$forceRefresh, existing=${cipherWebView != null}, expected=$expectedPlayerHash")
 
         // A dead renderer means the cached instance is a zombie — drop it so we rebuild below.
         if (cipherWebView?.isDead == true) {
@@ -315,9 +351,19 @@ object CipherDeobfuscator {
         // AFTER the build would record a config this WebView never actually incorporated — the
         // staleness this whole mechanism exists to prevent.
         val epochAtStart = PlayerConfigStore.configEpoch
-        if (!forceRefresh && cipherWebView != null && builtConfigEpoch == epochAtStart) {
+        if (canReuseCipherWebView(
+                hasWebView = cipherWebView != null,
+                forceRefresh = forceRefresh,
+                epochMatches = builtConfigEpoch == epochAtStart,
+                currentHash = currentPlayerHash,
+                expectedHash = expectedPlayerHash,
+            )
+        ) {
             Timber.tag(TAG).d("Reusing existing CipherWebView (hash=$currentPlayerHash)")
             return cipherWebView
+        }
+        if (cipherWebView != null && expectedPlayerHash != null && currentPlayerHash != expectedPlayerHash) {
+            Timber.tag(TAG).w("해독 WebView player($currentPlayerHash)가 보낸 STS의 player($expectedPlayerHash)와 달라 다시 만듦")
         }
 
         // The epoch whose config this build incorporates. Defaults to the pre-build snapshot; the
@@ -395,6 +441,10 @@ object CipherDeobfuscator {
         cipherWebView = webView
         currentPlayerHash = hash
         builtConfigEpoch = builtEpoch
+        if (expectedPlayerHash != null && hash != expectedPlayerHash) {
+            Timber.tag(TAG).w("보낸 STS의 player($expectedPlayerHash)와 해독 player($hash)가 달라 해독 생략")
+            return null
+        }
         return webView
     }
 

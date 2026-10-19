@@ -63,6 +63,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -120,6 +121,7 @@ import com.metrolist.music.extensions.toMediaItem
 import com.metrolist.music.models.MediaMetadata
 import com.metrolist.music.playback.queues.LocalAlbumRadio
 import com.metrolist.music.ui.utils.resize
+import com.metrolist.music.ui.utils.thumbnailBucketPx
 import com.metrolist.music.utils.joinByBullet
 import com.metrolist.music.utils.joinToArtistString
 import com.metrolist.music.utils.makeTimeString
@@ -577,13 +579,14 @@ fun SongListItem(
              },
              thumbnailContent = {
                  ItemThumbnail(
-                     thumbnailUrl = song.song.thumbnailUrl?.resize(200, 200),
+                     thumbnailUrl = song.song.thumbnailUrl,
                      albumIndex = albumIndex,
                      isSelected = isSelected,
                      isActive = isActive,
                      isPlaying = isPlaying,
                      shape = RoundedCornerShape(ThumbnailCornerRadius),
-                     modifier = Modifier.size(ListThumbnailSize)
+                     modifier = Modifier.size(ListThumbnailSize),
+                     displaySize = ListThumbnailSize,
                  )
              },
              trailingContent = trailingContent,
@@ -658,7 +661,8 @@ fun SongGridItem(
             isActive = isActive,
             isPlaying = isPlaying,
             shape = RoundedCornerShape(ThumbnailCornerRadius),
-            modifier = Modifier.size(gridHeight)
+            modifier = Modifier.size(gridHeight),
+            displaySize = gridHeight,
         )
         if (!isActive) {
             OverlayPlayButton(
@@ -806,7 +810,8 @@ fun AlbumListItem(
             isActive = isActive,
             isPlaying = isPlaying,
             shape = RoundedCornerShape(ThumbnailCornerRadius),
-            modifier = Modifier.size(ListThumbnailSize)
+            modifier = Modifier.size(ListThumbnailSize),
+            displaySize = ListThumbnailSize,
         )
     },
     trailingContent = trailingContent,
@@ -886,6 +891,7 @@ fun AlbumGridItem(
             isActive = isActive,
             isPlaying = isPlaying,
             shape = RoundedCornerShape(ThumbnailCornerRadius),
+            displaySize = maxWidth,
         )
 
         AlbumPlayButton(
@@ -1132,7 +1138,8 @@ fun MediaMetadataListItem(
                 isActive = isActive,
                 isPlaying = isPlaying,
                 shape = RoundedCornerShape(ThumbnailCornerRadius),
-                modifier = Modifier.size(ListThumbnailSize)
+                modifier = Modifier.size(ListThumbnailSize),
+                displaySize = ListThumbnailSize,
             )
         },
         trailingContent = trailingContent,
@@ -1198,7 +1205,8 @@ fun YouTubeListItem(
                     isActive = isActive,
                     isPlaying = isPlaying,
                     shape = if (item is ArtistItem) CircleShape else RoundedCornerShape(ThumbnailCornerRadius),
-                    modifier = Modifier.size(ListThumbnailSize)
+                    modifier = Modifier.size(ListThumbnailSize),
+                    displaySize = ListThumbnailSize,
                 )
             },
             trailingContent = trailingContent,
@@ -1291,6 +1299,7 @@ fun YouTubeGridItem(
             isActive = isActive,
             isPlaying = isPlaying,
             shape = if (item is ArtistItem) CircleShape else RoundedCornerShape(ThumbnailCornerRadius),
+            displaySize = maxWidth,
         )
 
         if (item is SongItem && !isActive) {
@@ -1459,9 +1468,14 @@ fun ItemThumbnail(
     modifier: Modifier = Modifier,
     albumIndex: Int? = null,
     isSelected: Boolean = false,
-    thumbnailRatio: Float = 1f
+    thumbnailRatio: Float = 1f,
+    displaySize: Dp? = null,
 ) {
     val cropAlbumArt by rememberPreference(CropAlbumArtKey, false)
+    // 화면에 그려지는 크기에 맞춰 받는다(목록 48dp 행이 544px 를 받으면 전송량이 행당 약 9배).
+    // 크기를 모르는 호출부는 예전처럼 544.
+    val requestPx = displaySize?.let { size -> thumbnailRequestPx(size) } ?: LEGACY_THUMBNAIL_PX
+    val requestUrl = remember(thumbnailUrl, requestPx) { thumbnailUrl?.resize(requestPx, requestPx) }
     
     Box(
         contentAlignment = Alignment.Center,
@@ -1473,7 +1487,7 @@ fun ItemThumbnail(
         if (albumIndex == null) {
             AsyncImage(
                 model = ImageRequest.Builder(LocalContext.current)
-                    .data(thumbnailUrl?.resize(544, 544))
+                    .data(requestUrl)
                     .memoryCachePolicy(coil3.request.CachePolicy.ENABLED)
                     .diskCachePolicy(coil3.request.CachePolicy.ENABLED)
                     .networkCachePolicy(coil3.request.CachePolicy.ENABLED)
@@ -1530,6 +1544,16 @@ fun ItemThumbnail(
                 )
         )
     }
+}
+
+private const val LEGACY_THUMBNAIL_PX = 544
+
+/** 표시 크기(dp)를 덮는 썸네일 요청 크기(px) 단계. 크기를 모르면(Infinity 등) 예전 기본값. */
+@Composable
+private fun thumbnailRequestPx(displaySize: Dp): Int {
+    if (!displaySize.value.isFinite() || displaySize.value <= 0f) return LEGACY_THUMBNAIL_PX
+    val px = with(LocalDensity.current) { displaySize.roundToPx() }
+    return thumbnailBucketPx(px)
 }
 
 @Composable
@@ -1650,6 +1674,10 @@ fun PlaylistThumbnail(
     cacheKey: String? = null
 ) {
     val cropAlbumArt by rememberPreference(CropAlbumArtKey, false)
+    // 정사각형 칸이라 두 변을 다 넘긴다. 한 변만 넘기던 예전 호출이 '=w144-h0-p-...'(HTTP 400)를 만들어
+    // 라이브러리 재생목록 커버가 안 나왔다.
+    val singlePx = thumbnailRequestPx(size)
+    val quarterPx = thumbnailRequestPx(size / 2)
     
     when (thumbnails.size) {
         0 -> Box(
@@ -1663,7 +1691,7 @@ fun PlaylistThumbnail(
         }
         1 -> AsyncImage(
             model = ImageRequest.Builder(LocalContext.current)
-                .data(thumbnails[0].resize((size.value * 3).toInt()))
+                .data(thumbnails[0].resize(singlePx, singlePx))
                 .apply { /* Removed cache key extensions due to unresolved in env */ }
                 .memoryCachePolicy(coil3.request.CachePolicy.ENABLED)
                 .diskCachePolicy(coil3.request.CachePolicy.ENABLED)
@@ -1690,7 +1718,7 @@ fun PlaylistThumbnail(
             ).fastForEachIndexed { index, alignment ->
                 AsyncImage(
                     model = ImageRequest.Builder(LocalContext.current)
-                        .data(thumbnails.getOrNull(index)?.resize((size.value * 1.5).toInt()))
+                        .data(thumbnails.getOrNull(index)?.resize(quarterPx, quarterPx))
                         .apply { /* Removed cache key extensions due to unresolved in env */ }
                         .memoryCachePolicy(coil3.request.CachePolicy.ENABLED)
                         .diskCachePolicy(coil3.request.CachePolicy.ENABLED)
