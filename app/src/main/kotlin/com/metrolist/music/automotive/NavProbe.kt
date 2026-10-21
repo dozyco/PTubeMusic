@@ -13,8 +13,6 @@ import android.media.AudioManager
 import android.media.AudioTrack
 import android.os.SystemClock
 import com.metrolist.music.playback.NavCompState
-import com.metrolist.music.playback.NavExperimentState
-import com.metrolist.music.playback.hasOwnMarker
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,9 +26,6 @@ import kotlin.math.sin
  * 신호는 실제 감시기 → NavGainController → player.volume 경로를 그대로 거치므로, 맞추기는 운행 때와
  * 같은 코드를 시험한다. ① 무음은 소리 없는 내비 신호만으로 차가 음악을 줄이는지(줄이는 깊이)를,
  * ② 경고음은 티맵 과속 경고와 같은 간격의 연속음을 들려준다.
- *
- * 묻힘 없애기 실험 카드의 「티맵식 경고음 시험」도 ② 를 그대로 쓴다(experiment=true). 그때는 상시 내비 신호·
- * 내비 채널 음악처럼 우리 표식이 붙은 내비 플레이어가 함께 있으므로, 표식 없는 내비 소리만 티맵으로 본다.
  *
  * 자체 스레드에서 돌고, 멈춤 요청은 50 ms 안에 반영된다. 어떤 경로로 끝나든 트랙 해제·포커스 반납·
  * 「비교」 해제를 한다.
@@ -47,14 +42,6 @@ object NavProbe {
         val inSignal: Boolean = false,
         val cycle: Int = 0,
         val message: String = "",
-        /** 묻힘 없애기 실험 카드가 시작한 「티맵식 경고음 시험」인지(아니면 티맵 보정 맞추기). */
-        val experiment: Boolean = false,
-    )
-
-    /** 지금 재생 중인 내비 안내 usage 플레이어 수. marked 는 그중 우리 표식(ALLOW_CAPTURE_BY_NONE)이 붙은 것. */
-    internal data class NavPlayers(
-        val all: Int,
-        val marked: Int,
     )
 
     /** 신호 길이 목록과, 각 신호 뒤에 쉬는 시간(마지막은 한 바퀴 끝의 휴식). */
@@ -71,7 +58,6 @@ object NavProbe {
     const val MSG_SURROUND_OFF = "서라운드가 '끔'으로 표시돼 있어 맞출 수 없습니다"
     private const val MSG_NOT_PLAYING = "음악을 먼저 재생하세요"
     private const val MSG_NAV_BUSY = "티맵 소리가 나고 있어 시작할 수 없습니다. 경로 안내를 끄고 다시 시도하세요"
-    private const val MSG_EXPERIMENT_ACTIVE = "묻힘 없애기 실험 중에는 맞출 수 없습니다. 실험을 모두 기본값으로 돌려 주세요"
     private const val MSG_NAV_INTRUDED = "티맵 소리가 끼어들어 멈췄습니다"
     private const val MSG_TIMEOUT = "3분이 지나 신호를 멈췄습니다"
     private const val MSG_FOCUS_LOST = "다른 소리가 오디오 우선권을 가져가 멈췄습니다"
@@ -126,42 +112,25 @@ object NavProbe {
             else -> false
         }
 
-    /**
-     * markedAreOurs(실험 시험)면 우리 표식이 붙은 내비 플레이어 — 이 신호, 상시 내비 신호, 내비 채널로 돌린 음악 — 를
-     * 모두 빼고 남은 것이 있으면 티맵이다(티맵은 표식이 없다). 아니면(맞추기) 예전처럼 개수로 본다.
-     */
-    internal fun foreignNav(
-        players: NavPlayers,
-        ownPlaying: Boolean,
-        msSinceOwnStop: Long,
-        markedAreOurs: Boolean,
-    ): Boolean = if (markedAreOurs) players.all - players.marked > 0 else foreignNav(players.all, ownPlaying, msSinceOwnStop)
-
-    /** experiment=true 는 묻힘 없애기 실험의 「티맵식 경고음 시험」(서라운드 표시와 무관하게 시험할 수 있다). */
-    fun start(
-        context: Context,
-        kind: Kind,
-        experiment: Boolean = false,
-    ) {
+    fun start(context: Context, kind: Kind) {
         val appContext = context.applicationContext
         synchronized(lock) {
             if (worker != null) return
             val am = appContext.getSystemService(AudioManager::class.java) ?: return
             val gateMessage =
                 when {
-                    !experiment && AudioDiag.surroundTag == AudioDiag.SURROUND_OFF -> MSG_SURROUND_OFF
-                    !experiment && NavExperimentState.applied.value.active -> MSG_EXPERIMENT_ACTIVE
+                    AudioDiag.surroundTag == AudioDiag.SURROUND_OFF -> MSG_SURROUND_OFF
                     !AudioDiag.isMusicPlaying -> MSG_NOT_PLAYING
-                    foreignNav(navPlayers(am), ownPlaying = false, msSinceOwnStop = Long.MAX_VALUE, markedAreOurs = experiment) -> MSG_NAV_BUSY
+                    navCount(am) > 0 -> MSG_NAV_BUSY
                     else -> null
                 }
             if (gateMessage != null) {
-                stateFlow.value = State(message = gateMessage, experiment = experiment)
+                stateFlow.value = State(message = gateMessage)
                 return
             }
             stopRequest = null
-            stateFlow.value = State(running = true, kind = kind, cycle = 1, experiment = experiment)
-            worker = Thread({ run(am, kind, experiment) }, "PTubeNavProbe").also { it.start() }
+            stateFlow.value = State(running = true, kind = kind, cycle = 1)
+            worker = Thread({ run(am, kind) }, "PTubeNavProbe").also { it.start() }
         }
     }
 
@@ -172,11 +141,7 @@ object NavProbe {
         }
     }
 
-    private fun run(
-        am: AudioManager,
-        kind: Kind,
-        experiment: Boolean,
-    ) {
+    private fun run(am: AudioManager, kind: Kind) {
         val attrs =
             AudioAttributes
                 .Builder()
@@ -196,7 +161,6 @@ object NavProbe {
                 }
                 .build()
         val plan = schedule(kind)
-        val diagLabel = if (experiment) "실험 ${kind.label}" else kind.label
         val startedAt = SystemClock.elapsedRealtime()
         var track: AudioTrack? = null
         var focusHeld = false
@@ -225,9 +189,9 @@ object NavProbe {
                         break@run
                     }
                     focusHeld = true
-                    AudioDiag.onProbeSignal(diagLabel, on = true)
+                    AudioDiag.onProbeSignal(kind.label, on = true)
                     signalOn = true
-                    stateFlow.value = State(running = true, kind = kind, inSignal = true, cycle = cycle, experiment = experiment)
+                    stateFlow.value = State(running = true, kind = kind, inSignal = true, cycle = cycle)
                     // 정적 트랙은 stop() 전까지 STARTED 로 남으므로, 매번 처음으로 되감아 다시 튼다
                     audio.stop()
                     audio.reloadStaticData()
@@ -244,7 +208,7 @@ object NavProbe {
                         // 우리 트랙이 도는 동안 내내 200 ms마다 확인한다(한 번만 보면 신호 중간에 끝나는 티맵 소리를 놓친다)
                         if (now() - signalStart >= NAV_CHECK_IN_SIGNAL_MS && now() - lastSignalNavCheck >= NAV_CHECK_INTERVAL_MS) {
                             lastSignalNavCheck = now()
-                            if (foreignNav(navPlayers(am), ownPlaying = true, msSinceOwnStop = 0, markedAreOurs = experiment)) {
+                            if (foreignNav(navCount(am), ownPlaying = true, msSinceOwnStop = 0)) {
                                 endMessage = MSG_NAV_INTRUDED
                                 break@run
                             }
@@ -253,12 +217,12 @@ object NavProbe {
 
                     audio.stop()
                     signalOn = false
-                    AudioDiag.onProbeSignal(diagLabel, on = false)
+                    AudioDiag.onProbeSignal(kind.label, on = false)
                     val stoppedAt = now()
                     if (ABANDON_LAG_MS > 0) SystemClock.sleep(ABANDON_LAG_MS)
                     am.abandonAudioFocusRequest(focusRequest)
                     focusHeld = false
-                    stateFlow.value = State(running = true, kind = kind, inSignal = false, cycle = cycle, experiment = experiment)
+                    stateFlow.value = State(running = true, kind = kind, inSignal = false, cycle = cycle)
 
                     var lastNavCheck = 0L
                     while (now() - stoppedAt < plan.gapAfterMs[index]) {
@@ -270,7 +234,7 @@ object NavProbe {
                         val sinceStop = now() - stoppedAt
                         if (sinceStop >= NAV_QUIET_AFTER_STOP_MS && now() - lastNavCheck >= NAV_CHECK_INTERVAL_MS) {
                             lastNavCheck = now()
-                            if (foreignNav(navPlayers(am), ownPlaying = false, msSinceOwnStop = sinceStop, markedAreOurs = experiment)) {
+                            if (foreignNav(navCount(am), ownPlaying = false, msSinceOwnStop = sinceStop)) {
                                 endMessage = MSG_NAV_INTRUDED
                                 break@run
                             }
@@ -283,30 +247,22 @@ object NavProbe {
         } finally {
             runCatching { track?.stop() }
             runCatching { track?.release() }
-            if (signalOn) AudioDiag.onProbeSignal(diagLabel, on = false)
+            if (signalOn) AudioDiag.onProbeSignal(kind.label, on = false)
             if (focusHeld) runCatching { am.abandonAudioFocusRequest(focusRequest) }
             NavCompState.bypass.value = false
-            AudioDiag.event("${if (experiment) "티맵식 경고음 시험" else "맞추기 신호(${kind.label})"} 끝: $endMessage")
+            AudioDiag.event("맞추기 신호(${kind.label}) 끝: $endMessage")
             synchronized(lock) {
                 worker = null
                 stopRequest = null
-                stateFlow.value = State(message = endMessage, experiment = experiment)
+                stateFlow.value = State(message = endMessage)
             }
         }
     }
 
-    private fun navPlayers(am: AudioManager): NavPlayers =
+    private fun navCount(am: AudioManager): Int =
         runCatching {
-            var all = 0
-            var marked = 0
-            for (config in am.activePlaybackConfigurations) {
-                val attrs = config.audioAttributes
-                if (usageRegex.find(attrs.toString())?.groupValues?.get(1) != NAV_USAGE) continue
-                all++
-                if (attrs.hasOwnMarker()) marked++
-            }
-            NavPlayers(all, marked)
-        }.getOrDefault(NavPlayers(0, 0))
+            am.activePlaybackConfigurations.count { usageRegex.find(it.audioAttributes.toString())?.groupValues?.get(1) == NAV_USAGE }
+        }.getOrDefault(0)
 
     /**
      * 모노 48 kHz 16-bit 정적 트랙. 무음은 0, 경고음은 880 Hz → 660 Hz 두 음(-14 dBFS, 10 ms 페이드)이고

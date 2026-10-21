@@ -331,17 +331,6 @@ class MusicService :
     private var lastReportedBase = -1f
     private lateinit var navGainController: NavGainController
 
-    // 묻힘 없애기 실험(상시 내비 신호·음악 출력 채널). 메인 스레드에서만 바꾼다. 실험 중이거나 서라운드가 '끔'으로
-    // 표시돼 있으면 티맵 보정은 올리지 않는다(우리 상시 신호가 보정을 건드리지 않게).
-    private var navExperiment = NavExperimentConfig()
-    private lateinit var navSignalKeeper: NavSignalKeeper
-    private var surroundAllowsBoost = true
-
-    // 플레이어별로 sink 가 실제로 오프로드 중인지(마지막 AudioTrack 기준)와, 오프로드가 풀리기를 기다리는 출력 채널
-    // 변경. 분석 콜백도 메인 스레드로 오므로 메인 스레드에서만 다룬다. 해제된 플레이어는 저절로 빠진다.
-    private val sinkOffloaded = java.util.WeakHashMap<ExoPlayer, Boolean>()
-    private val pendingChannelAttrs = java.util.WeakHashMap<ExoPlayer, AnalyticsListener>()
-
     // 모든 포커스 요청이 같은 리스너를 써야 시스템에서 같은 클라이언트로 취급돼, 요청 객체를
     // 바꿔도 이전 등록이 따로 남지 않는다.
     private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { handleAudioFocusChange(it) }
@@ -800,9 +789,6 @@ class MusicService :
             // 아직 레벨 프레임이 없으므로 시작 시의 쉬는 레벨은 '줄어듦'으로 잡히지 않는다
             AudioDiag.setNavCompRest(cfg.restDb)
         }
-        // 실험의 음악 출력 채널은 첫 플레이어부터 쓴다(진단에는 플레이어보다 먼저 알린다)
-        navExperiment = startupPrefs!!.toNavExperimentConfig()
-        AudioDiag.setMusicChannel(navExperiment.channel)
         player = createExoPlayer(prefs = startupPrefs!!)
         player.addListener(this@MusicService)
         sleepTimer =
@@ -817,12 +803,6 @@ class MusicService :
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         setupAudioFocusRequest()
         applyPlayerVolumes()
-        navSignalKeeper =
-            NavSignalKeeper(
-                audioManager = audioManager,
-                onTrackChanged = AudioDiag::onKeeperTrack,
-                onEvent = AudioDiag::event,
-            )
         scope.launch {
             // 진단을 켜고 끌 때 미디어센터의 "소리 줄어듦 표시" 버튼을 넣고 뺀다
             AudioDiag.enabledFlow.collect { updateNotification() }
@@ -1097,24 +1077,15 @@ class MusicService :
 
         // 차량 서라운드를 끄면 차가 음악을 줄이지 않으므로 '끔'으로 표시돼 있으면 올리지 않는다(쉬는 레벨은 그대로)
         AudioDiag.surroundTagFlow.collect(scope) { tag ->
-            surroundAllowsBoost = tag != AudioDiag.SURROUND_OFF
-            updateNavBoostAllowed()
+            navGainController.setBoostAllowed(tag != AudioDiag.SURROUND_OFF)
         }
-
-        // 묻힘 없애기 실험(실험 카드) → 음악 출력 채널, 상시 내비 신호
-        dataStore.data
-            .map { it.toNavExperimentConfig() }
-            .distinctUntilChanged()
-            .collectLatest(scope) { applyNavExperiment(it) }
 
         combine(
             dataStore.data.map { it[AudioOffload] ?: false },
             dataStore.data.map { it[CrossfadeEnabledKey] ?: false },
-            dataStore.data.map { it.toNavExperimentConfig().channel },
-        ) { offloadPref, crossfadeEnabled, channel ->
+        ) { offloadPref, crossfadeEnabled ->
             // Force disable offload if crossfade is enabled to prevent volume ramp issues
-            // (실험 채널(내비/음성 명령)도 오프로드를 쓰지 않는다 — 오프로드 sink 에 속성을 바꾸면 재생 오류가 난다)
-            useOffloadFor(offloadPref, crossfadeEnabled, channel)
+            if (crossfadeEnabled) false else offloadPref
         }.distinctUntilChanged()
             .collectLatest(scope) { useOffload ->
                 player.setOffloadEnabled(useOffload)
@@ -1521,8 +1492,14 @@ class MusicService :
                 )
                 .setHandleAudioBecomingNoisy(true)
                 .setWakeMode(C.WAKE_MODE_NETWORK)
-                .setAudioAttributes(musicAudioAttributes(), false)
-                .setSeekBackIncrementMs(5000)
+                .setAudioAttributes(
+                    AudioAttributes
+                        .Builder()
+                        .setUsage(C.USAGE_MEDIA)
+                        .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                        .build(),
+                    false,
+                ).setSeekBackIncrementMs(5000)
                 .setSeekForwardIncrementMs(5000)
                 .setDeviceVolumeControlEnabled(true)
                 .build()
@@ -1535,7 +1512,7 @@ class MusicService :
         if (prefs != null) {
             val offload = prefs[AudioOffload] ?: false
             val crossfade = prefs[CrossfadeEnabledKey] ?: false
-            val useOffload = useOffloadFor(offload, crossfade, navExperiment.channel)
+            val useOffload = if (crossfade) false else offload
             offloadActiveCached = useOffload
             player.setOffloadEnabled(useOffload)
             player.skipSilenceEnabled = prefs[SkipSilenceKey] ?: false
@@ -1544,7 +1521,7 @@ class MusicService :
                 runBlocking {
                     val offload = dataStore.get(AudioOffload, false)
                     val crossfade = dataStore.get(CrossfadeEnabledKey, false)
-                    val useOffload = useOffloadFor(offload, crossfade, navExperiment.channel)
+                    val useOffload = if (crossfade) false else offload
                     offloadActiveCached = useOffload
                     setOffloadEnabled(useOffload)
                     skipSilenceEnabled = dataStore.get(SkipSilenceKey, false)
@@ -1555,17 +1532,6 @@ class MusicService :
         player.addAnalyticsListener(AudioDiag.analyticsListener)
         // 살리지 못한 스트림 로드 오류(응답 코드·바이트 위치·몇 번째 요청·해석 후 경과)를 진단에 남긴다
         player.addAnalyticsListener(streamLoadDiagnostics)
-        // 실험 채널을 바꿀 때 오프로드 중인 sink 에는 속성을 바로 걸지 않으려고 실제 오프로드 여부를 기억한다
-        player.addAnalyticsListener(
-            object : AnalyticsListener {
-                override fun onAudioTrackInitialized(
-                    eventTime: AnalyticsListener.EventTime,
-                    audioTrackConfig: AudioSink.AudioTrackConfig,
-                ) {
-                    sinkOffloaded[player] = audioTrackConfig.offload
-                }
-            },
-        )
         // prepare/재생 전에 지금 volume(기본×티맵 보정 쉬는 레벨)을 건다. 새 플레이어가 1.0 으로 크게 시작하지 않게 한다.
         player.volume = (if (::playerVolume.isInitialized) calculateEffectiveVolume() else 1f) * navGain
 
@@ -1594,92 +1560,13 @@ class MusicService :
                 .build()
     }
 
-    /**
-     * 모든 음악 플레이어의 오디오 속성(만들 때와 실험 채널을 바꿀 때 같은 곳에서). usage 만 실험 채널을 따르고,
-     * 미디어가 아닌 채널이면 진단·감시기·맞추기 신호가 우리 음악을 티맵과 가려내도록 표식(ALLOW_CAPTURE_BY_NONE)을
-     * 단다. 앱의 오디오 포커스 요청은 어느 채널이든 USAGE_MEDIA 그대로다(setupAudioFocusRequest).
-     */
-    private fun musicAudioAttributes(): AudioAttributes =
-        AudioAttributes
-            .Builder()
-            .setUsage(navExperiment.channel.usage)
-            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
-            .apply { if (navExperiment.channel != MusicOutputChannel.MEDIA) setAllowedCapturePolicy(C.ALLOW_CAPTURE_BY_NONE) }
-            .build()
-
-    /** 묻힘 없애기 실험 반영(메인 스레드). 채널이 바뀌면 지금 있는 플레이어 모두에 새 속성을 건다. */
-    private fun applyNavExperiment(cfg: NavExperimentConfig) {
-        val old = navExperiment
-        navExperiment = cfg
-        if (cfg.channel != old.channel) {
-            // 새 오디오 트랙이 나타나기 전에 진단이 알고 있어야 우리 음악으로 본다
-            AudioDiag.setMusicChannel(cfg.channel)
-            listOfNotNull(player, secondaryPlayer, fadingPlayer).forEach { applyMusicAudioAttributes(it) }
-        }
-        navSignalKeeper.setMode(cfg.signal)
-        navPromptWatcher?.setIgnoreOwnMarked(cfg.active)
-        updateNavBoostAllowed()
-        AudioDiag.setExperiment(cfg.label, cfg.tag)
-        NavExperimentState.applied.value = cfg
-    }
-
-    /**
-     * [target] 에 지금 실험 채널의 음악 속성을 건다. sink 가 실제로 오프로드(인코딩 포맷) 중이면 바로 걸지 않는다 —
-     * Media3 가 새 속성으로 오프로드를 다시 확인하다 지원 안 함이 나오면 passthrough 로 넘어가 재생 오류로 멈춘다.
-     * 그때는 오프로드가 꺼지고(미디어가 아닌 채널이면 위 combine 이 끈다) PCM AudioTrack 이 새로 만들어진 뒤에 건다.
-     * 크로스페이드가 켜져 있으면 오프로드가 늘 꺼져 있으므로 보조·사라지는 플레이어는 바로 걸린다.
-     */
-    private fun applyMusicAudioAttributes(target: ExoPlayer) {
-        pendingChannelAttrs.remove(target)?.let { target.removeAnalyticsListener(it) }
-        val attrs = musicAudioAttributes()
-        if (target.audioAttributes == attrs) return
-        if (sinkOffloaded[target] != true) {
-            target.setAudioAttributes(attrs, false)
-            return
-        }
-        AudioDiag.event("실험: 출력 채널 변경 대기(오프로드 해제 중)")
-        val waiter =
-            object : AnalyticsListener {
-                override fun onAudioTrackInitialized(
-                    eventTime: AnalyticsListener.EventTime,
-                    audioTrackConfig: AudioSink.AudioTrackConfig,
-                ) {
-                    if (audioTrackConfig.offload) return
-                    target.removeAnalyticsListener(this)
-                    pendingChannelAttrs.remove(target)
-                    // 기다리는 사이 채널이 또 바뀌었을 수 있으므로 지금 값으로 건다
-                    val now = musicAudioAttributes()
-                    if (target.audioAttributes != now) {
-                        target.setAudioAttributes(now, false)
-                        AudioDiag.event("실험: 출력 채널 변경 적용(오프로드 해제됨)")
-                    }
-                }
-            }
-        pendingChannelAttrs[target] = waiter
-        target.addAnalyticsListener(waiter)
-    }
-
-    private fun updateNavBoostAllowed() {
-        val reason =
-            when {
-                navExperiment.active -> "묻힘 없애기 실험 중"
-                !surroundAllowsBoost -> "서라운드 '끔' 표시"
-                else -> "서라운드 켬/미지정"
-            }
-        navGainController.setBoostAllowed(surroundAllowsBoost && !navExperiment.active, reason)
-    }
-
     /** 티맵 보정 설정 반영: 컨트롤러에 넘기고, 켜져 있을 때만 다른 앱 소리 감시기를 돌린다. */
     private fun applyNavCompConfig(cfg: NavCompConfig) {
         navGainController.configure(cfg)
         AudioDiag.setNavCompRest(cfg.restDb)
         if (cfg.enabled) {
             if (navPromptWatcher == null) {
-                navPromptWatcher =
-                    NavPromptWatcher(audioManager, navPromptListener).also {
-                        it.setIgnoreOwnMarked(navExperiment.active)
-                        it.start()
-                    }
+                navPromptWatcher = NavPromptWatcher(audioManager, navPromptListener).also { it.start() }
             }
         } else {
             navPromptWatcher?.stop()
@@ -3281,21 +3168,12 @@ class MusicService :
     }
 
     /**
-     * 진단·상시 신호에 지금 재생 상태를 알린다(메인 스레드). 플레이어를 바꿔 끼우면 새 플레이어의 '변화'만 들어오므로
+     * 진단에 지금 재생 상태를 알린다(메인 스레드). 플레이어를 바꿔 끼우면 새 플레이어의 '변화'만 들어오므로
      * 바꿔 낀 곳·크로스페이드가 끝난 곳에서도 부른다. 크로스페이드 중에는 사라지는 플레이어 소리도 음악으로 센다.
-     * wantsPlay 는 재생하려는 중 — 곡 전환·스킵 안정화 대기(RESOLVE_SETTLE_MS)·재버퍼링처럼 playWhenReady 로 소리를
-     * 기다리는 동안 — 이라 상시 신호를 끄지 않는다. 일시정지·곡 끝·오류(IDLE)는 재생 의도가 없다.
      */
     private fun syncPlayingState() {
         val fadingAudible = isCrossfading && fadingPlayer?.isPlaying == true
-        val playing = player.isPlaying || fadingAudible
-        AudioDiag.setPlaying(playing)
-        if (!::navSignalKeeper.isInitialized) return
-        val wantsPlay =
-            player.playWhenReady &&
-                player.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE &&
-                (player.playbackState == Player.STATE_BUFFERING || player.playbackState == Player.STATE_READY)
-        navSignalKeeper.setPlaying(playing, playing || wantsPlay)
+        AudioDiag.setPlaying(player.isPlaying || fadingAudible)
     }
 
     override fun onEvents(
@@ -3329,17 +3207,8 @@ class MusicService :
             currentMediaMetadata.value = player.currentMetadata
         }
 
-        if (events.containsAny(
-                Player.EVENT_IS_PLAYING_CHANGED,
-                Player.EVENT_PLAY_WHEN_READY_CHANGED,
-                Player.EVENT_PLAYBACK_STATE_CHANGED,
-                Player.EVENT_PLAYBACK_SUPPRESSION_REASON_CHANGED,
-            )
-        ) {
-            syncPlayingState()
-        }
-
         if (events.containsAny(Player.EVENT_IS_PLAYING_CHANGED)) {
+            syncPlayingState()
             updateWidgetUI(player.isPlaying)
             if (player.isPlaying) {
                 discordIntentionalDisconnect = false
@@ -5283,8 +5152,6 @@ class MusicService :
         if (::navGainController.isInitialized) navGainController.release()
         navPromptWatcher?.stop()
         navPromptWatcher = null
-        if (::navSignalKeeper.isInitialized) navSignalKeeper.release()
-        NavExperimentState.applied.value = NavExperimentConfig()
         AudioDiag.stopWatching()
         closeAudioEffectSession()
         mediaLibrarySessionCallback.release()

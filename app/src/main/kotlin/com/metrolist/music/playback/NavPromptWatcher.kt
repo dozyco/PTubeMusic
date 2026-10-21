@@ -50,10 +50,6 @@ class NavPromptWatcher(
 
     private val handler = Handler(Looper.getMainLooper())
     private var started = false
-
-    // 묻힘 없애기 실험 중에는 우리 표식(ALLOW_CAPTURE_BY_NONE)이 붙은 플레이어 — 상시 내비 신호, 내비/음성 채널로
-    // 돌린 우리 음악 — 를 안내음·끼어들기로 세지 않는다. 실험이 아니면 맞추기 신호도 세야 하므로(보정 경로 시험) 끈다.
-    private var ignoreOwnMarked = false
     private var playbackInterruption: String? = null
     private var recordingInterruption: String? = null
     private var modeInterruption: String? = null
@@ -113,12 +109,6 @@ class NavPromptWatcher(
     /** 지금 시점의 통화 모드를 다시 읽는다(포커스 손실 직후처럼 콜백보다 먼저 판단해야 할 때). */
     fun refreshMode() = onMode(audioManager.mode)
 
-    fun setIgnoreOwnMarked(value: Boolean) {
-        if (value == ignoreOwnMarked) return
-        ignoreOwnMarked = value
-        if (started) runCatching { onPlayback(audioManager.activePlaybackConfigurations) }
-    }
-
     private fun onPlayback(configs: List<AudioPlaybackConfiguration>) {
         if (!started) return
         val prompts = LinkedHashSet<String>()
@@ -126,9 +116,7 @@ class NavPromptWatcher(
         var nav = false
         var car = false
         for (config in configs) {
-            val attrs = config.audioAttributes
-            if (ignoreOwnMarked && attrs.hasOwnMarker()) continue
-            val usage = usageRegex.find(attrs.toString())?.groupValues?.get(1) ?: continue
+            val usage = usageRegex.find(config.audioAttributes.toString())?.groupValues?.get(1) ?: continue
             if (usage == NAV_GUIDANCE_USAGE) nav = true
             if (usage in CAR_SOUND_USAGES) car = true
             when (usage) {

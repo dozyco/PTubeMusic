@@ -726,10 +726,6 @@ private fun SettingsScreen(
             Spacer(modifier = Modifier.height(16.dp))
             NavCompCard()
 
-            // 묻힘 없애기 실험 카드(실험용: 상시 내비 신호, 음악 출력 채널)
-            Spacer(modifier = Modifier.height(16.dp))
-            NavExperimentCard()
-
             // 오디오 진단 카드 (경고음 때 음악이 작아지는 원인 기록)
             Spacer(modifier = Modifier.height(16.dp))
             AudioDiagCard()
