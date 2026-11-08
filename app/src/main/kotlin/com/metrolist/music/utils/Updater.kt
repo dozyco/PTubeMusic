@@ -6,13 +6,15 @@
 package com.metrolist.music.utils
 
 import com.metrolist.music.BuildConfig
-import io.ktor.client.HttpClient
-import io.ktor.client.request.get
-import io.ktor.client.statement.bodyAsText
+import com.metrolist.music.update.ReleaseVersion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 data class ReleaseInfo(
     val tagName: String,
@@ -27,94 +29,135 @@ data class ReleaseAsset(
     val downloadUrl: String,
     val size: Long,
     val architecture: String,
-    val variant: String // "foss" or "gms"
+    val variant: String, // "foss" or "gms"
+    // GitHub 가 업로드 때 계산해 둔 SHA-256(소문자 16진수). 예비 경로로 찾은 릴리즈에는 없다.
+    val sha256: String? = null,
 )
 
+/**
+ * PTubeMusic 공개 릴리즈(GitHub dozyco/PTubeMusic) 확인. 릴리즈마다 versionName·versionCode 가 그대로라
+ * 태그(v0.172)와 이 빌드의 [BuildConfig.PTUBE_RELEASE] 를 소수로 비교한다([ReleaseVersion]).
+ */
 object Updater {
-    private val client = HttpClient()
+    private const val REPO = "dozyco/PTubeMusic"
+    private const val DEFAULT_API_BASE = "https://api.github.com/repos/$REPO"
+    private const val RELEASES_PAGE = "https://github.com/$REPO/releases"
+
+    // API 는 저장소 이름이 바뀌면 301 로 옮겨 주므로 리다이렉트를 따라간다
+    private val client =
+        OkHttpClient
+            .Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .build()
+
+    // /releases/latest 예비 경로는 리다이렉트의 Location 에서 태그를 읽으므로 따라가지 않는다
+    private val pageClient = client.newBuilder().followRedirects(false).build()
+
     var lastCheckTime = -1L
         private set
-    
+
     private var cachedReleaseInfo: ReleaseInfo? = null
     private var cachedAllReleases: List<ReleaseInfo> = emptyList()
-    
+
     private const val CHECK_INTERVAL_MILLIS = 2 * 60 * 60 * 1000L // 2 hours
-    private const val GITHUB_API_BASE = "https://api.github.com/repos/MetrolistGroup/Metrolist"
+
+    /** 이 빌드의 공개 릴리즈 번호(예: "0.172"). 개발 빌드는 빈 값. */
+    val currentRelease: String get() = BuildConfig.PTUBE_RELEASE
+
+    // 에뮬 시험: adb shell setprop debug.ptube.update_api http://10.0.2.2:8765/repos/test (디버그 빌드만)
+    private val apiBase: String
+        get() =
+            (if (BuildConfig.DEBUG) DebugProps.get("debug.ptube.update_api") else null)
+                ?.trimEnd('/')
+                ?: DEFAULT_API_BASE
 
     /**
-     * Compares two version strings.
+     * Compares two release tags (v0.172 style) as decimals.
      * Returns: 1 if v1 > v2, -1 if v1 < v2, 0 if equal
      */
-    fun compareVersions(v1: String, v2: String): Int {
-        val v1Parts = v1.removePrefix("v").split(".").map { it.toIntOrNull() ?: 0 }
-        val v2Parts = v2.removePrefix("v").split(".").map { it.toIntOrNull() ?: 0 }
-        val maxLength = maxOf(v1Parts.size, v2Parts.size)
-        
-        for (i in 0 until maxLength) {
-            val part1 = v1Parts.getOrNull(i) ?: 0
-            val part2 = v2Parts.getOrNull(i) ?: 0
-            when {
-                part1 > part2 -> return 1
-                part1 < part2 -> return -1
-            }
-        }
-        return 0
-    }
+    fun compareVersions(v1: String, v2: String): Int = ReleaseVersion.compare(v1, v2).coerceIn(-1, 1)
 
-    /**
-     * Checks if the latest version is newer than the current version.
-     * Returns true if an update is available (latestVersion > currentVersion)
-     */
-    fun isUpdateAvailable(currentVersion: String, latestVersion: String): Boolean {
-        return compareVersions(latestVersion, currentVersion) > 0
-    }
+    /** Returns true if [latestVersion] (a release tag) is newer than [currentVersion] (this build's release). */
+    fun isUpdateAvailable(currentVersion: String, latestVersion: String): Boolean =
+        ReleaseVersion.isNewer(latestVersion, currentVersion)
 
-    /**
-     * Get the current app's architecture and variant
-     */
-    private fun getCurrentAppVariant(): Pair<String, String> {
-        val architecture = BuildConfig.ARCHITECTURE
-        val variant = if (BuildConfig.CAST_AVAILABLE) "gms" else "foss"
-        return architecture to variant
-    }
-
-    /**
-     * Parse release assets from GitHub API response
-     */
     private fun parseAssets(assetsArray: JSONArray): List<ReleaseAsset> {
         val assets = mutableListOf<ReleaseAsset>()
-        
         for (i in 0 until assetsArray.length()) {
             val asset = assetsArray.getJSONObject(i)
             val name = asset.getString("name")
-            
-            // Skip non-APK files
             if (!name.endsWith(".apk")) continue
-            
-            val downloadUrl = asset.getString("browser_download_url")
-            val size = asset.getLong("size")
-            
-            // Parse architecture and variant from filename
-            val (arch, variant) = when {
-                name == "Metrolist.apk" -> "universal" to "foss"
-                name == "Metrolist-with-Google-Cast.apk" -> "universal" to "gms"
-                name.startsWith("app-") && name.endsWith("-release.apk") -> {
-                    val arch = name.removePrefix("app-").removeSuffix("-release.apk")
-                    arch to "foss"
-                }
-                name.startsWith("app-") && name.endsWith("-with-Google-Cast.apk") -> {
-                    val arch = name.removePrefix("app-").removeSuffix("-with-Google-Cast.apk")
-                    arch to "gms"
-                }
-                else -> null to null
-            }
-            
-            if (arch != null && variant != null) {
-                assets.add(ReleaseAsset(name, downloadUrl, size, arch, variant))
-            }
+            val digest = asset.text("digest").takeIf { it.startsWith("sha256:") }?.removePrefix("sha256:")
+            assets.add(
+                ReleaseAsset(
+                    name = name,
+                    downloadUrl = asset.getString("browser_download_url"),
+                    size = asset.optLong("size", -1L),
+                    architecture = BuildConfig.ARCHITECTURE,
+                    variant = if (BuildConfig.CAST_AVAILABLE) "gms" else "foss",
+                    sha256 = digest?.lowercase(),
+                ),
+            )
         }
-        
         return assets
+    }
+
+    // GitHub 는 비운 제목·본문을 null 로 준다 — optString 은 그걸 "null" 글자로 돌려준다
+    private fun JSONObject.text(key: String): String = if (isNull(key)) "" else optString(key)
+
+    private fun parseRelease(json: JSONObject): ReleaseInfo =
+        ReleaseInfo(
+            tagName = json.getString("tag_name"),
+            versionName = json.text("name").ifBlank { json.getString("tag_name") },
+            description = json.text("body"),
+            releaseDate = json.text("published_at"),
+            assets = parseAssets(json.getJSONArray("assets")),
+        )
+
+    private fun getText(url: String): String {
+        val request =
+            Request
+                .Builder()
+                .url(url)
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "PTubeMusic-Updater")
+                .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw IOException("HTTP ${response.code} ($url)")
+            return response.body?.string() ?: throw IOException("빈 응답 ($url)")
+        }
+    }
+
+    /**
+     * API 한도(IP 당 시간당 60회, 차량 LTE 는 공유 IP 일 수 있다)에 걸렸을 때의 예비 경로: 릴리즈 페이지의
+     * /releases/latest 리다이렉트로 태그만 알아내고 받을 주소는 릴리즈 관례(PTubeMusic.test.<태그>.apk)로 만든다.
+     * 지문(SHA-256)은 없으므로 받은 뒤 서명 검사만 한다.
+     */
+    private fun latestFromReleasePage(): ReleaseInfo {
+        val request = Request.Builder().url("$RELEASES_PAGE/latest").header("User-Agent", "PTubeMusic-Updater").build()
+        val location =
+            pageClient.newCall(request).execute().use { response ->
+                response.header("Location") ?: throw IOException("HTTP ${response.code} (releases/latest)")
+            }
+        val tag = location.substringAfterLast("/tag/", "").substringBefore('?').ifBlank { throw IOException("태그를 찾지 못함: $location") }
+        val apkName = "PTubeMusic.test.$tag.apk"
+        return ReleaseInfo(
+            tagName = tag,
+            versionName = "PTubeMusic.test.$tag",
+            description = "",
+            releaseDate = "",
+            assets =
+                listOf(
+                    ReleaseAsset(
+                        name = apkName,
+                        downloadUrl = "$RELEASES_PAGE/download/$tag/$apkName",
+                        size = -1L,
+                        architecture = BuildConfig.ARCHITECTURE,
+                        variant = if (BuildConfig.CAST_AVAILABLE) "gms" else "foss",
+                    ),
+                ),
+        )
     }
 
     /**
@@ -123,23 +166,15 @@ object Updater {
     suspend fun getLatestRelease(forceRefresh: Boolean = false): Result<ReleaseInfo> =
         withContext(Dispatchers.IO) {
             runCatching {
-                // Return cached if available and not forcing refresh
                 if (cachedReleaseInfo != null && !forceRefresh) {
                     return@runCatching cachedReleaseInfo!!
                 }
-                
-                val response = client.get("$GITHUB_API_BASE/releases/latest")
-                    .bodyAsText()
-                val json = JSONObject(response)
-                
-                val releaseInfo = ReleaseInfo(
-                    tagName = json.getString("tag_name"),
-                    versionName = json.getString("name"),
-                    description = json.getString("body"),
-                    releaseDate = json.getString("published_at"),
-                    assets = parseAssets(json.getJSONArray("assets"))
-                )
-                
+                val releaseInfo =
+                    runCatching { parseRelease(JSONObject(getText("$apiBase/releases/latest"))) }
+                        .recoverCatching { apiError ->
+                            if (apiBase != DEFAULT_API_BASE) throw apiError
+                            latestFromReleasePage()
+                        }.getOrThrow()
                 cachedReleaseInfo = releaseInfo
                 lastCheckTime = System.currentTimeMillis()
                 releaseInfo
@@ -155,57 +190,33 @@ object Updater {
                 if (cachedAllReleases.isNotEmpty() && !forceRefresh) {
                     return@runCatching cachedAllReleases
                 }
-                
                 val releases = mutableListOf<ReleaseInfo>()
                 var page = 1
-                var hasMore = true
-                
-                while (hasMore && page <= 10) { // Limit to 10 pages
-                    val response = client.get("$GITHUB_API_BASE/releases?page=$page&per_page=30")
-                        .bodyAsText()
-                    val json = JSONArray(response)
-                    
-                    if (json.length() == 0) {
-                        hasMore = false
-                        break
-                    }
-                    
-                    for (i in 0 until json.length()) {
-                        val releaseObj = json.getJSONObject(i)
-                        releases.add(ReleaseInfo(
-                            tagName = releaseObj.getString("tag_name"),
-                            versionName = releaseObj.getString("name"),
-                            description = releaseObj.getString("body"),
-                            releaseDate = releaseObj.getString("published_at"),
-                            assets = parseAssets(releaseObj.getJSONArray("assets"))
-                        ))
-                    }
-                    
+                while (page <= 10) { // Limit to 10 pages
+                    val json = JSONArray(getText("$apiBase/releases?page=$page&per_page=30"))
+                    if (json.length() == 0) break
+                    for (i in 0 until json.length()) releases.add(parseRelease(json.getJSONObject(i)))
                     page++
                 }
-                
                 cachedAllReleases = releases
                 releases
             }
         }
 
+    /** 설치할 APK. 릴리즈에는 차량용(arm64) APK 하나만 올린다. */
+    fun findApkAsset(releaseInfo: ReleaseInfo): ReleaseAsset? =
+        releaseInfo.assets.firstOrNull { it.name.startsWith("PTubeMusic", ignoreCase = true) }
+            ?: releaseInfo.assets.firstOrNull()
+
     /**
      * Get the download URL for the correct app variant
      */
-    fun getDownloadUrlForCurrentVariant(releaseInfo: ReleaseInfo): String? {
-        val (currentArch, currentVariant) = getCurrentAppVariant()
-        
-        return releaseInfo.assets
-            .find { it.architecture == currentArch && it.variant == currentVariant }
-            ?.downloadUrl
-    }
+    fun getDownloadUrlForCurrentVariant(releaseInfo: ReleaseInfo): String? = findApkAsset(releaseInfo)?.downloadUrl
 
     /**
      * Get all available download URLs for a release
      */
-    fun getAllDownloadUrls(releaseInfo: ReleaseInfo): Map<String, String> {
-        return releaseInfo.assets.associate { "${it.architecture}-${it.variant}" to it.downloadUrl }
-    }
+    fun getAllDownloadUrls(releaseInfo: ReleaseInfo): Map<String, String> = releaseInfo.assets.associate { it.name to it.downloadUrl }
 
     /**
      * Check if update is needed (respects 2-hour cache)
@@ -213,29 +224,14 @@ object Updater {
     suspend fun checkForUpdate(forceRefresh: Boolean = false): Result<Pair<ReleaseInfo?, Boolean>> =
         withContext(Dispatchers.IO) {
             runCatching {
-                // Check if we should fetch (2 hour interval)
-                val shouldFetch = forceRefresh || 
-                    (System.currentTimeMillis() - lastCheckTime) > CHECK_INTERVAL_MILLIS
-                
-                if (!shouldFetch && cachedReleaseInfo != null) {
-                    val hasUpdate = isUpdateAvailable(
-                        BuildConfig.VERSION_NAME,
-                        cachedReleaseInfo!!.versionName
-                    )
-                    return@runCatching cachedReleaseInfo!! to hasUpdate
-                }
-                
-                val result = getLatestRelease(forceRefresh = true)
-                if (result.isSuccess) {
-                    val releaseInfo = result.getOrThrow()
-                    val hasUpdate = isUpdateAvailable(
-                        BuildConfig.VERSION_NAME,
-                        releaseInfo.versionName
-                    )
-                    releaseInfo to hasUpdate
-                } else {
-                    throw result.exceptionOrNull() ?: Exception("Unknown error")
-                }
+                val shouldFetch = forceRefresh || (System.currentTimeMillis() - lastCheckTime) > CHECK_INTERVAL_MILLIS
+                val releaseInfo =
+                    if (!shouldFetch && cachedReleaseInfo != null) {
+                        cachedReleaseInfo!!
+                    } else {
+                        getLatestRelease(forceRefresh = true).getOrThrow()
+                    }
+                releaseInfo to isUpdateAvailable(currentRelease, releaseInfo.tagName)
             }
         }
 
@@ -243,10 +239,8 @@ object Updater {
      * Get the download URL for the correct app variant
      * Returns null if no matching asset is found
      */
-    fun getLatestDownloadUrl(): String? {
-        return cachedReleaseInfo?.let { getDownloadUrlForCurrentVariant(it) }
-    }
-    
+    fun getLatestDownloadUrl(): String? = cachedReleaseInfo?.let { getDownloadUrlForCurrentVariant(it) }
+
     /**
      * Get the latest release info (cached)
      */

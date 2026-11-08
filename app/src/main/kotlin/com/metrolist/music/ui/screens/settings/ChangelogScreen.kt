@@ -31,7 +31,6 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.metrolist.music.R
-import com.metrolist.music.BuildConfig
 import com.metrolist.music.utils.ReleaseInfo
 import com.metrolist.music.utils.Updater
 
@@ -48,8 +47,9 @@ fun ChangelogScreen(
 
     LaunchedEffect(Unit) {
         Updater.getAllReleases().onSuccess { allReleases ->
+            // 이 빌드까지의 릴리즈만 보인다(개발 빌드는 번호가 없어 전부)
             releases = allReleases.filter { release ->
-                Updater.compareVersions(BuildConfig.VERSION_NAME, release.tagName) >= 0
+                Updater.currentRelease.isBlank() || Updater.compareVersions(Updater.currentRelease, release.tagName) >= 0
             }
             isLoading = false
         }.onFailure {

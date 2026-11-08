@@ -3,12 +3,10 @@ package com.metrolist.music.playback.audio
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
-import com.metrolist.music.automotive.AudioDiag
 import timber.log.Timber
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
-import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.tanh
 
@@ -37,12 +35,6 @@ class VolumeNormalizationAudioProcessor : AudioProcessor {
     private var buffer: ByteBuffer = EMPTY_BUFFER
     private var outputBuffer: ByteBuffer = EMPTY_BUFFER
     private var inputEnded = false
-
-    // 오디오 진단용 레벨 측정 (100 ms 창). 진단이 꺼져 있으면 누적하지 않는다.
-    private var meterWindowSamples = 0
-    private var meterSamples = 0
-    private var meterInSq = 0.0
-    private var meterOutSq = 0.0
 
     // 게인 변화를 RAMP_MS 동안 선형으로 옮겨 계단식 변화(덕킹 보상 ±10 dB 등)로 인한 클릭을 막는다.
     // 오디오 스레드에서만 쓴다.
@@ -108,8 +100,6 @@ class VolumeNormalizationAudioProcessor : AudioProcessor {
 
         Timber.tag(TAG).d("Configured: sampleRate=$sampleRate, channels=$channelCount, encoding=$encoding")
 
-        meterWindowSamples = (sampleRate / 10) * channelCount
-        resetMeter()
         snapGain = true
         isActive = true
         return AudioProcessor.AudioFormat(sampleRate, channelCount, encoding)
@@ -120,8 +110,6 @@ class VolumeNormalizationAudioProcessor : AudioProcessor {
     override fun queueInput(inputBuffer: ByteBuffer) {
         val gain = currentGain
         val applyGain = enabled && gain.targetGainMb != 0
-        val meter = AudioDiag.enabled && meterWindowSamples > 0
-        val appliedGainMb = if (applyGain) gain.targetGainMb else 0
 
         val inputSize = inputBuffer.remaining()
         if (inputSize == 0) return
@@ -152,7 +140,6 @@ class VolumeNormalizationAudioProcessor : AudioProcessor {
                         sample
                     }
                     out.putShort(processed)
-                    if (meter) accumulateMeter(sample / 32768.0, processed / 32768.0, appliedGainMb)
                 }
             }
 
@@ -173,7 +160,6 @@ class VolumeNormalizationAudioProcessor : AudioProcessor {
                     out.put((processed and 0xFF).toByte())
                     out.put(((processed shr 8) and 0xFF).toByte())
                     out.put(((processed shr 16) and 0xFF).toByte())
-                    if (meter) accumulateMeter(sample / 8388608.0, processed / 8388608.0, appliedGainMb)
                 }
             }
 
@@ -190,7 +176,6 @@ class VolumeNormalizationAudioProcessor : AudioProcessor {
                         sample
                     }
                     out.putInt(processed)
-                    if (meter) accumulateMeter(sample / 2147483648.0, processed / 2147483648.0, appliedGainMb)
                 }
             }
 
@@ -205,7 +190,6 @@ class VolumeNormalizationAudioProcessor : AudioProcessor {
                         sample
                     }
                     out.putFloat(processed)
-                    if (meter) accumulateMeter(sample.toDouble(), processed.toDouble(), appliedGainMb)
                 }
             }
         }
@@ -238,23 +222,6 @@ class VolumeNormalizationAudioProcessor : AudioProcessor {
         return appliedLinear
     }
 
-    private fun accumulateMeter(input: Double, output: Double, gainMb: Int) {
-        meterInSq += input * input
-        meterOutSq += output * output
-        if (++meterSamples >= meterWindowSamples) {
-            val preDb = 10.0 * log10(meterInSq / meterSamples + 1e-12)
-            val postDb = 10.0 * log10(meterOutSq / meterSamples + 1e-12)
-            AudioDiag.onLevelFrame(preDb.toFloat(), postDb.toFloat(), gainMb)
-            resetMeter()
-        }
-    }
-
-    private fun resetMeter() {
-        meterSamples = 0
-        meterInSq = 0.0
-        meterOutSq = 0.0
-    }
-
     override fun queueEndOfStream() {
         inputEnded = true
     }
@@ -273,7 +240,6 @@ class VolumeNormalizationAudioProcessor : AudioProcessor {
     override fun flush() {
         outputBuffer = EMPTY_BUFFER
         inputEnded = false
-        resetMeter()
         snapGain = true
     }
 
@@ -281,7 +247,6 @@ class VolumeNormalizationAudioProcessor : AudioProcessor {
     override fun reset() {
         flush()
         buffer = EMPTY_BUFFER
-        meterWindowSamples = 0
         sampleRate = 0
         channelCount = 0
         encoding = C.ENCODING_INVALID

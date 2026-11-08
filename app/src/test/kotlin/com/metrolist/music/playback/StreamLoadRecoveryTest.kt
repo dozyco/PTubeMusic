@@ -282,16 +282,4 @@ class StreamLoadRecoveryTest {
         evidence.reset()
         assertFalse(evidence.record("c"))
     }
-
-    @Test
-    fun `rate limiter reports how many events were suppressed`() {
-        val limiter = DiagRateLimiter(maxEvents = 2, windowMs = 60_000, clock = { now })
-        assertEquals(0, limiter.tryAcquire())
-        assertEquals(0, limiter.tryAcquire())
-        assertNull(limiter.tryAcquire())
-        assertNull(limiter.tryAcquire())
-        now += 60_000
-        assertEquals(2, limiter.tryAcquire())
-        assertEquals(0, limiter.tryAcquire())
-    }
 }

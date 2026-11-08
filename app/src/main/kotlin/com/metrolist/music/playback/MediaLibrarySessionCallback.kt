@@ -75,9 +75,8 @@ import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import com.metrolist.music.automotive.AlbumArtContentProvider
-import com.metrolist.music.automotive.AudioDiag
-import com.metrolist.music.automotive.LogBuffer
 import kotlinx.coroutines.withTimeoutOrNull
+import timber.log.Timber
 
 class MediaLibrarySessionCallback
 @Inject
@@ -123,7 +122,7 @@ constructor(
                     shownSongLists.clear()
                     homeFeed.clear()
                     lastSearchSongs = emptyList()
-                    LogBuffer.log("계정(쿠키) 변경 → 브라우즈 캐시 비움")
+                    Timber.d("계정(쿠키) 변경 → 브라우즈 캐시 비움")
                 }
         }
     }
@@ -185,9 +184,11 @@ constructor(
         session: MediaSession,
         controller: MediaSession.ControllerInfo,
     ): MediaSession.ConnectionResult {
-        val connectionResult = super.onConnect(session, controller)
+        // super.onConnect() 의 명령 목록에 기대지 않는다. Media3 1.11 부터 super 는 명령이 빈 표식용 결과를 돌려줘
+        // 그대로 쓰면 미디어센터·P.Log 가 재생·목록 명령을 하나도 못 받는다(업스트림 #4404). 아래 기본 상수는
+        // 1.10 의 super 결과와 같다 — 모든 컨트롤러에 전체 권한(신뢰 여부로 나누지 않음).
         return MediaSession.ConnectionResult.accept(
-            connectionResult.availableSessionCommands
+            MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
                 .buildUpon()
                 .add(MediaSessionConstants.CommandToggleLike)
                 .add(MediaSessionConstants.CommandToggleStartRadio)
@@ -195,9 +196,8 @@ constructor(
                 .add(MediaSessionConstants.CommandToggleShuffle)
                 .add(MediaSessionConstants.CommandToggleRepeatMode)
                 .add(MediaSessionConstants.CommandAddToTargetPlaylist)
-                .add(MediaSessionConstants.CommandDiagMark)
                 .build(),
-            connectionResult.availablePlayerCommands,
+            MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS,
         )
     }
 
@@ -220,7 +220,6 @@ constructor(
 
             MediaSessionConstants.ACTION_TOGGLE_REPEAT_MODE -> session.player.toggleRepeatMode()
             MediaSessionConstants.ACTION_ADD_TO_TARGET_PLAYLIST -> addToTargetPlaylist()
-            MediaSessionConstants.ACTION_DIAG_MARK -> com.metrolist.music.automotive.AudioDiag.mark("미디어센터 버튼")
         }
         return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
     }
@@ -240,17 +239,17 @@ constructor(
         params: MediaLibraryService.LibraryParams?,
     ): ListenableFuture<LibraryResult<MediaItem>> {
         // 차량이 보내는 root hint 전체 로깅 (EXTRA_MEDIA_ART_SIZE_HINT_PIXELS 확인용)
-        LogBuffer.log("onGetLibraryRoot 호출됨, controller=${browser.packageName}")
+        Timber.d("onGetLibraryRoot 호출됨, controller=${browser.packageName}")
         val extras = params?.extras
         if (extras != null) {
-            LogBuffer.log("rootHints 키 개수: ${extras.keySet().size}")
+            Timber.d("rootHints 키 개수: ${extras.keySet().size}")
             extras.keySet().forEach { key ->
-                LogBuffer.log("rootHint: $key = ${extras.get(key)}")
+                Timber.d("rootHint: $key = ${extras.get(key)}")
             }
             // 차량이 원하는 목록 아트 크기(폴스타4 = 256). 브라우즈 카드 아트를 이 크기로 받는다(예전 544 고정).
             AlbumArtContentProvider.onBrowseRootHint(extras.getInt(MEDIA_ART_SIZE_HINT_KEY, 0))
         } else {
-            LogBuffer.log("rootHints 없음 (params or extras null)")
+            Timber.d("rootHints 없음 (params or extras null)")
         }
         // 전역 콘텐츠 스타일 힌트.
         // 폴스타4 등 일부 OEM 차량은 개별 MediaItem 의 CONTENT_STYLE_BROWSABLE_HINT 를 무시하고
@@ -292,7 +291,7 @@ constructor(
         params: MediaLibraryService.LibraryParams?,
     ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> =
         scope.future(Dispatchers.IO) {
-            LogBuffer.log("onGetChildren: parentId=$parentId")
+            Timber.d("onGetChildren: parentId=$parentId")
 
             // 차량 시동 직후엔 player나 네트워크가 아직 준비 안 됐을 수 있다.
             // 최대 5초까지 짧은 대기 후 진행. 그래도 준비 안 되면 ofError 반환.
@@ -308,10 +307,10 @@ constructor(
             val waited = System.currentTimeMillis() - waitStart
             val finalPlayerReady = service.isPlayerReady.value
             val finalNetworkReady = service.isNetworkConnected.value
-            LogBuffer.log("onGetChildren 준비 대기 종료: ${waited}ms, player=$finalPlayerReady, network=$finalNetworkReady")
+            Timber.d("onGetChildren 준비 대기 종료: ${waited}ms, player=$finalPlayerReady, network=$finalNetworkReady")
 
             if (!finalPlayerReady || !finalNetworkReady) {
-                LogBuffer.log("onGetChildren: 준비 안 됨 → ofError 반환 (parentId=$parentId)")
+                Timber.d("onGetChildren: 준비 안 됨 → ofError 반환 (parentId=$parentId)")
                 return@future LibraryResult.ofError(SessionError.ERROR_SESSION_DISCONNECTED)
             }
 
@@ -377,7 +376,7 @@ constructor(
                                 )
                             }
                         }
-                    LogBuffer.log("ROOT tabs count=${rootItems.size}, names=${rootItems.map { it.mediaMetadata.title }}")
+                    Timber.d("ROOT tabs count=${rootItems.size}, names=${rootItems.map { it.mediaMetadata.title }}")
                     if (showYoutubePlaylists) {
                         rootItems + browsableMediaItem(
                             MusicService.YOUTUBE_PLAYLIST,
@@ -398,7 +397,7 @@ constructor(
 
                 MusicService.ARTIST -> {
                     val artistStart = System.currentTimeMillis()
-                    LogBuffer.log("YouTube.library(corpus_artists) + libraryPodcastChannels 호출 시작")
+                    Timber.d("YouTube.library(corpus_artists) + libraryPodcastChannels 호출 시작")
 
                     // 1) 음악 아티스트 구독
                     val musicArtists: List<ArtistItem> = try {
@@ -407,7 +406,7 @@ constructor(
                                 ?.items?.filterIsInstance<ArtistItem>()
                         }
                     } catch (e: Exception) {
-                        LogBuffer.log("corpus_artists 실패: ${e.message}")
+                        Timber.d("corpus_artists 실패: ${e.message}")
                         null
                     } ?: emptyList()
 
@@ -418,7 +417,7 @@ constructor(
                                 ?.items?.filterIsInstance<ArtistItem>()
                         }
                     } catch (e: Exception) {
-                        LogBuffer.log("libraryPodcastChannels 실패: ${e.message}")
+                        Timber.d("libraryPodcastChannels 실패: ${e.message}")
                         null
                     } ?: emptyList()
 
@@ -426,8 +425,8 @@ constructor(
                     val artistList: List<ArtistItem> =
                         musicArtists.distinctBy { it.id }
 
-                    LogBuffer.log("ARTIST 음악=${musicArtists.size}, 일반채널=${otherChannels.size}, 합계=${artistList.size}")
-                    LogBuffer.log("ARTIST count=${artistList.size}, first=${artistList.firstOrNull()?.title}")
+                    Timber.d("ARTIST 음악=${musicArtists.size}, 일반채널=${otherChannels.size}, 합계=${artistList.size}")
+                    Timber.d("ARTIST count=${artistList.size}, first=${artistList.firstOrNull()?.title}")
 
                     artistList.map { artist ->
                         // 그리드 형식 hint 박아서 큰 카드로 표시 (공식 YouTube Music 처럼)
@@ -473,7 +472,7 @@ constructor(
                                 ?.items?.filterIsInstance<AlbumItem>()
                                 ?: emptyList()
                         } ?: run {
-                            LogBuffer.log("YouTube.library(ALBUM) 타임아웃 (10초)")
+                            Timber.d("YouTube.library(ALBUM) 타임아웃 (10초)")
                             emptyList()
                         }
                     } catch (e: Exception) {
@@ -495,20 +494,20 @@ constructor(
                 MusicService.PLAYLIST -> {
                     // YouTube 라이브러리에 저장/생성한 실제 플레이리스트만 표시
                     val ytPlaylistStart = System.currentTimeMillis()
-                    LogBuffer.log("YouTube.library(FEmusic_liked_playlists) 호출 시작")
+                    Timber.d("YouTube.library(FEmusic_liked_playlists) 호출 시작")
                     val ytPlaylists: List<PlaylistItem> = try {
                         val result = withTimeoutOrNull(10_000) {
                             YouTube.library("FEmusic_liked_playlists").completed().getOrNull()
                                 ?.items?.filterIsInstance<PlaylistItem>()
                                 ?: emptyList()
                         } ?: run {
-                            LogBuffer.log("YouTube.library(PLAYLIST) 타임아웃 (10초)")
+                            Timber.d("YouTube.library(PLAYLIST) 타임아웃 (10초)")
                             emptyList()
                         }
-                        LogBuffer.log("YouTube.library(FEmusic_liked_playlists) 완료, ${System.currentTimeMillis() - ytPlaylistStart}ms, playlists=${result.size}")
+                        Timber.d("YouTube.library(FEmusic_liked_playlists) 완료, ${System.currentTimeMillis() - ytPlaylistStart}ms, playlists=${result.size}")
                         result
                     } catch (e: Exception) {
-                        LogBuffer.log("YouTube.library(FEmusic_liked_playlists) 실패: ${e.message}")
+                        Timber.d("YouTube.library(FEmusic_liked_playlists) 실패: ${e.message}")
                         reportException(e)
                         emptyList()
                     }
@@ -606,7 +605,7 @@ constructor(
                             items.add(folder)
                         }
 
-                        LogBuffer.log("HOME 폴더 ${items.size}개 생성")
+                        Timber.d("HOME 폴더 ${items.size}개 생성")
                         items
                     } catch (e: Exception) {
                         reportException(e)
@@ -662,20 +661,20 @@ constructor(
                         parentId.startsWith("${MusicService.RECOMMENDED}/HOME_SECTION/") -> {
                             val encoded = parentId.removePrefix("${MusicService.RECOMMENDED}/HOME_SECTION/")
                             val targetTitle = try { java.net.URLDecoder.decode(encoded, "UTF-8") } catch (e: Exception) { encoded }
-                            LogBuffer.log("HOME_SECTION 열기: '$targetTitle'")
+                            Timber.d("HOME_SECTION 열기: '$targetTitle'")
 
                             // 홈 탭에서 받아 둔 스냅샷 우선(재호출 없이 즉시 열림). 폴더 ID 가 섹션 제목 기준이라,
                             // 그사이 홈이 갱신됐으면 차량이 들고 있는 예전 폴더는 직전 스냅샷에서 찾는다.
                             val snapshots = listOfNotNull(homeFeed.peek(HOME_FEED_KEY)?.sections, homeFeed.peekPrevious(HOME_FEED_KEY)?.sections)
                                 .ifEmpty {
-                                    LogBuffer.log("HOME_SECTION: 캐시 비어있음, home 재호출")
+                                    Timber.d("HOME_SECTION: 캐시 비어있음, home 재호출")
                                     listOfNotNull(homeSections())
                                 }
                             val target = snapshots.firstNotNullOfOrNull { sections ->
                                 sections.firstOrNull { it.title == targetTitle }
                             }
                             if (target == null) {
-                                LogBuffer.log("HOME_SECTION '$targetTitle' 못 찾음")
+                                Timber.d("HOME_SECTION '$targetTitle' 못 찾음")
                                 emptyList()
                             } else {
                                 val result = mutableListOf<MediaItem>()
@@ -739,7 +738,7 @@ constructor(
                                     }
                                     if (mi != null) result.add(mi)
                                 }
-                                LogBuffer.log("HOME_SECTION '$targetTitle' 아이템 ${result.size}개")
+                                Timber.d("HOME_SECTION '$targetTitle' 아이템 ${result.size}개")
                                 result
                             }
                         }
@@ -787,16 +786,16 @@ constructor(
     ): ListenableFuture<LibraryResult<Void>> {
         scope.future(Dispatchers.IO) {
             try {
-                LogBuffer.log("onSearch 호출됨: query=$query")
+                Timber.d("onSearch 호출됨: query=$query")
                 val onlineResults = YouTube.search(query, YouTube.SearchFilter.FILTER_SONG)
                     .getOrNull()
                     ?.items
                     ?.filterIsInstance<SongItem>()
                     ?: emptyList()
-                LogBuffer.log("onSearch: ${onlineResults.size}개 결과")
+                Timber.d("onSearch: ${onlineResults.size}개 결과")
                 session.notifySearchResultChanged(browser, query, onlineResults.size, params)
             } catch (e: Exception) {
-                LogBuffer.log("onSearch 실패: ${e.message}")
+                Timber.d("onSearch 실패: ${e.message}")
                 session.notifySearchResultChanged(browser, query, 0, params)
             }
         }
@@ -817,7 +816,7 @@ constructor(
             }
 
             try {
-                LogBuffer.log("onGetSearchResult: query=$query")
+                Timber.d("onGetSearchResult: query=$query")
                 val searchStart = System.currentTimeMillis()
 
                 // 1. searchSummary 로 Top result 받기
@@ -826,7 +825,7 @@ constructor(
                     ?.firstOrNull { it.title.contains("Top", ignoreCase = true) || it.title.contains("최상", ignoreCase = true) }
                     ?.items
                     ?: emptyList()
-                LogBuffer.log("Top result: ${topResultItems.size}개")
+                Timber.d("Top result: ${topResultItems.size}개")
 
                 // 2. 카테고리별 검색 병렬 호출 (각 필터로)
                 val songsResult = YouTube.search(query, YouTube.SearchFilter.FILTER_SONG).getOrNull()
@@ -834,25 +833,25 @@ constructor(
                     ?.filterExplicit(context.dataStore.get(HideExplicitKey, false))
                     ?.filterVideoSongs(context.dataStore.get(HideVideoSongsKey, false))
                     ?: emptyList()
-                LogBuffer.log("Songs: ${songsResult.size}개")
+                Timber.d("Songs: ${songsResult.size}개")
 
                 val albumsResult = YouTube.search(query, YouTube.SearchFilter.FILTER_ALBUM).getOrNull()
                     ?.items?.filterIsInstance<AlbumItem>()
                     ?: emptyList()
-                LogBuffer.log("Albums: ${albumsResult.size}개")
+                Timber.d("Albums: ${albumsResult.size}개")
 
                 val artistsResult = YouTube.search(query, YouTube.SearchFilter.FILTER_ARTIST).getOrNull()
                     ?.items?.filterIsInstance<ArtistItem>()
                     ?: emptyList()
-                LogBuffer.log("Artists: ${artistsResult.size}개")
+                Timber.d("Artists: ${artistsResult.size}개")
 
                 val videosResult = YouTube.search(query, YouTube.SearchFilter.FILTER_VIDEO).getOrNull()
                     ?.items?.filterIsInstance<SongItem>()
                     ?.filterExplicit(context.dataStore.get(HideExplicitKey, false))
                     ?: emptyList()
-                LogBuffer.log("Videos: ${videosResult.size}개")
+                Timber.d("Videos: ${videosResult.size}개")
 
-                LogBuffer.log("카테고리별 검색 완료: ${System.currentTimeMillis() - searchStart}ms")
+                Timber.d("카테고리별 검색 완료: ${System.currentTimeMillis() - searchStart}ms")
 
                 // 3. 각 섹션을 그룹 hint 박아서 합치기
                 val items = mutableListOf<MediaItem>()
@@ -939,13 +938,13 @@ constructor(
                 videosResult.forEach { addItem(it, "Videos") }
 
                 lastSearchSongs = allSongs.distinctBy { it.id }
-                LogBuffer.log("SEARCH lastSearchSongs 저장: 총 ${lastSearchSongs.size}곡")
-                LogBuffer.log("SEARCH items 총 ${items.size}개")
+                Timber.d("SEARCH lastSearchSongs 저장: 총 ${lastSearchSongs.size}곡")
+                Timber.d("SEARCH items 총 ${items.size}개")
 
                 LibraryResult.ofItemList(items, params)
 
             } catch (e: Exception) {
-                LogBuffer.log("onGetSearchResult 실패: ${e.message}")
+                Timber.d("onGetSearchResult 실패: ${e.message}")
                 reportException(e)
                 LibraryResult.ofItemList(emptyList<MediaItem>(), params)
             }
@@ -959,7 +958,7 @@ constructor(
         startPositionMs: Long,
     ): ListenableFuture<MediaItemsWithStartPosition> =
         scope.future(Dispatchers.IO) {
-            LogBuffer.log("onSetMediaItems called: mediaId=${mediaItems.firstOrNull()?.mediaId}, count=${mediaItems.size}")
+            Timber.d("onSetMediaItems called: mediaId=${mediaItems.firstOrNull()?.mediaId}, count=${mediaItems.size}")
             // 새 재생 요청은 모두 이전의 대기 중인 선택과 목록 붙이기를 무효화한다
             val generation = playRequestGeneration.incrementAndGet()
             val result = resolveSetMediaItems(mediaItems, startPositionMs, generation)
@@ -968,7 +967,7 @@ constructor(
             // 더 최근 선택을 덮거나, 실패·타임아웃이 빈 큐로 지금 재생을 지우지 않게.
             if (!BrowseQueue.isApplicable(generation, latest, result?.mediaItems?.size ?: 0)) {
                 val why = if (generation != latest) "더 최근 선택이 있음" else "곡 목록 없음"
-                LogBuffer.log("차량 곡 선택 적용 안 함($why): ${mediaItems.firstOrNull()?.mediaId}")
+                Timber.d("차량 곡 선택 적용 안 함($why): ${mediaItems.firstOrNull()?.mediaId}")
                 // 차량(legacy) 경로는 실패한 future 를 무시하고 플레이어를 건드리지 않는다. 빈 목록을 돌려주면 지금 재생이 지워진다.
                 throw IllegalStateException("곡 선택 적용 안 함: $why")
             }
@@ -1063,7 +1062,7 @@ constructor(
                 // 엉뚱한 첫 곡을 틀거나 큐를 비우지 않는다(요청 없음).
                 val tapped = runCatching { database.getSongById(songId) }.getOrNull()
                 if (tapped == null) {
-                    LogBuffer.log("홈 곡 $songId 를 스냅샷·DB 에서 못 찾음")
+                    Timber.d("홈 곡 $songId 를 스냅샷·DB 에서 못 찾음")
                     return null
                 }
                 logTapToQueue("누른 곡 먼저", MusicService.RECOMMENDED, start, 1)
@@ -1137,7 +1136,7 @@ constructor(
                         } ?: emptyList()
 
                     onlineResults.forEachIndexed { idx, songItem ->
-                        LogBuffer.log("SEARCH 결과[$idx]: id=${songItem.id}, title=${songItem.title}")
+                        Timber.d("SEARCH 결과[$idx]: id=${songItem.id}, title=${songItem.title}")
                         try {
                             database.query { insert(songItem.toMediaMetadata()) }
                             database.song(songItem.id).first()?.let { newSong ->
@@ -1187,7 +1186,7 @@ constructor(
     private suspend fun shownSongList(parentId: String): List<SongItem>? {
         val age = shownSongLists.ageMs(parentId)
         val songs = shownSongLists.get(parentId, BROWSE_LIST_MAX_AGE_MS, ioScope) { loadSongList(parentId) }
-        if (age != null && age < BROWSE_LIST_MAX_AGE_MS) LogBuffer.log("목록 캐시 사용: $parentId (${age / 1000}초 전, ${songs?.size ?: 0}곡)")
+        if (age != null && age < BROWSE_LIST_MAX_AGE_MS) Timber.d("목록 캐시 사용: $parentId (${age / 1000}초 전, ${songs?.size ?: 0}곡)")
         return songs
     }
 
@@ -1215,7 +1214,7 @@ constructor(
                 }
             } catch (e: Exception) {
                 reportException(e)
-                LogBuffer.log("목록 받기 실패: $parentId, ${e.message}")
+                Timber.d("목록 받기 실패: $parentId, ${e.message}")
                 null
             }
         val filtered =
@@ -1223,7 +1222,7 @@ constructor(
                 ?.filterExplicit(context.dataStore.get(HideExplicitKey, false))
                 ?.filterVideoSongs(context.dataStore.get(HideVideoSongsKey, false))
                 ?.distinctBy { it.id }
-        LogBuffer.log("목록 받기: $parentId, ${SystemClock.elapsedRealtime() - start}ms, ${filtered?.size ?: -1}곡")
+        Timber.d("목록 받기: $parentId, ${SystemClock.elapsedRealtime() - start}ms, ${filtered?.size ?: -1}곡")
         return filtered?.takeIf { it.isNotEmpty() }
     }
 
@@ -1248,7 +1247,7 @@ constructor(
             withTimeoutOrNull(LIST_REQUEST_TIMEOUT_MS) {
                 YouTube.playlist("LM").getOrNull()
             } ?: run {
-                LogBuffer.log("YouTube.playlist('LM') 실패 또는 타임아웃")
+                Timber.d("YouTube.playlist('LM') 실패 또는 타임아웃")
                 return null
             }
         // 연속 페이지는 요청마다 시간 제한을 두고, 전체 상한에 걸려도 받은 페이지는 버리지 않는다(예전엔 전체 10초가
@@ -1266,7 +1265,7 @@ constructor(
                 withTimeoutOrNull(LIST_REQUEST_TIMEOUT_MS) { YouTube.playlistContinuation(continuation).getOrNull() }
                     ?.let { it.songs to it.continuation }
             }
-        if (budgetHit) LogBuffer.log("LIKED: 시간 상한, ${lmSongs.size}곡까지만")
+        if (budgetHit) Timber.d("LIKED: 시간 상한, ${lmSongs.size}곡까지만")
         val songs =
             lmSongs
                 .filterExplicit(context.dataStore.get(HideExplicitKey, false))
@@ -1276,7 +1275,7 @@ constructor(
             try {
                 songs.map { it.id }.chunked(SQLITE_MAX_IN_ARGS).flatMap { ids -> database.getSongsByIds(ids) }
             } catch (e: Exception) {
-                LogBuffer.log("LIKED DB 조회 실패: ${e.message}")
+                Timber.d("LIKED DB 조회 실패: ${e.message}")
                 emptyList()
             }
         val existingIds = existing.mapTo(HashSet()) { it.id }
@@ -1287,7 +1286,7 @@ constructor(
                 missing.forEach { songItem -> insert(songItem.toMediaMetadata().copy(liked = true)) }
             }
         }
-        LogBuffer.log("LIKED: 서버 ${lmSongs.size}곡, 해제곡 ${unlikedIds.size}개 제외, 새로 저장 ${missing.size}곡")
+        Timber.d("LIKED: 서버 ${lmSongs.size}곡, 해제곡 ${unlikedIds.size}개 제외, 새로 저장 ${missing.size}곡")
         return songs.filterNot { it.id in unlikedIds }
     }
 
@@ -1295,7 +1294,7 @@ constructor(
         val artistPage =
             withTimeoutOrNull(LIST_REQUEST_TIMEOUT_MS) { YouTube.artist(artistId).getOrNull() }
                 ?: run {
-                    LogBuffer.log("YouTube.artist($artistId) 실패 또는 타임아웃")
+                    Timber.d("YouTube.artist($artistId) 실패 또는 타임아웃")
                     return null
                 }
 
@@ -1323,11 +1322,11 @@ constructor(
                     }
                 }
             } catch (e: Exception) {
-                LogBuffer.log("artistItems 호출 실패: ${e.message}")
+                Timber.d("artistItems 호출 실패: ${e.message}")
                 reportException(e)
             }
         }
-        LogBuffer.log("아티스트($artistId) 첫 페이지 ${firstPageSongs.size}곡 + 더보기 ${moreSongs.size}곡")
+        Timber.d("아티스트($artistId) 첫 페이지 ${firstPageSongs.size}곡 + 더보기 ${moreSongs.size}곡")
         return firstPageSongs + moreSongs
     }
 
@@ -1338,7 +1337,7 @@ constructor(
     private suspend fun homeSections(): List<HomePage.Section>? {
         val maxAge = HomeFeedPolicy.maxAgeMs(homeFeed.peek(HOME_FEED_KEY), HOME_MAX_AGE_MS, HOME_PARTIAL_MAX_AGE_MS)
         val age = homeFeed.ageMs(HOME_FEED_KEY)
-        if (age != null && age < maxAge) LogBuffer.log("홈 캐시 사용 (${age / 1000}초 전)")
+        if (age != null && age < maxAge) Timber.d("홈 캐시 사용 (${age / 1000}초 전)")
         return homeFeed.get(HOME_FEED_KEY, maxAge, ioScope) { fetchHomeSections() }?.sections
     }
 
@@ -1348,17 +1347,17 @@ constructor(
         var failed = false
         for (page in 0 until HOME_MAX_PAGES) {
             val homeStart = SystemClock.elapsedRealtime()
-            LogBuffer.log("YouTube.home() 호출 시작 (HOME, page=$page)")
+            Timber.d("YouTube.home() 호출 시작 (HOME, page=$page)")
             val result =
                 withTimeoutOrNull(LIST_REQUEST_TIMEOUT_MS) {
                     YouTube.home(continuation)
-                        .onFailure { LogBuffer.log("YouTube.home() 실패 (HOME, page=$page): ${it.message}"); reportException(it) }
+                        .onFailure { Timber.d("YouTube.home() 실패 (HOME, page=$page): ${it.message}"); reportException(it) }
                         .getOrNull()
                 } ?: run {
-                    LogBuffer.log("YouTube.home() 실패 또는 타임아웃 (HOME, page=$page)")
+                    Timber.d("YouTube.home() 실패 또는 타임아웃 (HOME, page=$page)")
                     null
                 }
-            LogBuffer.log("YouTube.home() 완료 (HOME, page=$page), ${SystemClock.elapsedRealtime() - homeStart}ms, sections=${result?.sections?.size ?: -1}")
+            Timber.d("YouTube.home() 완료 (HOME, page=$page), ${SystemClock.elapsedRealtime() - homeStart}ms, sections=${result?.sections?.size ?: -1}")
             if (result == null) {
                 failed = true
                 break
@@ -1370,7 +1369,7 @@ constructor(
         // 중간 페이지가 실패·타임아웃이면 이미 있는 완전한 홈을 덮지 않는다(최대 페이지까지 받았으면 완전한 결과로 친다)
         val current = homeFeed.peek(HOME_FEED_KEY)
         if (failed && allSections.isNotEmpty()) {
-            LogBuffer.log(
+            Timber.d(
                 "홈 일부만 받음 (섹션 ${allSections.size}개)" +
                     if (current?.complete == true) ", 이전 완전한 홈 유지" else ", 짧게만 캐시",
             )
@@ -1465,7 +1464,7 @@ constructor(
             if (afterItems.isNotEmpty()) player.addMediaItems(afterItems)
             // 셔플이 켜져 있으면 붙인 곡들이 셔플 순서의 무작위 위치(누른 곡 앞 포함)에 끼므로 누른 곡을 맨 앞에 두고 다시 섞는다
             service.reshuffleFromCurrent()
-            LogBuffer.log("누른 곡 앞뒤로 ${beforeItems.size}+${afterItems.size}곡 붙임 ($parentId)")
+            Timber.d("누른 곡 앞뒤로 ${beforeItems.size}+${afterItems.size}곡 붙임 ($parentId)")
             // 목록이 오기 전에 누른 곡이 이미 실패해 멈췄으면(넘길 곡이 없었음) 이제 다음 곡으로 넘긴다
             service.continueAfterQueueExtended(songId)
         }
@@ -1492,8 +1491,7 @@ constructor(
         count: Int,
     ) {
         val message = "차량 곡 선택 → 큐 확정 ${SystemClock.elapsedRealtime() - startMs}ms ($how, $parentId, ${count}곡)"
-        LogBuffer.log(message)
-        AudioDiag.event(message)
+        Timber.d(message)
     }
 
     private fun drawableUri(

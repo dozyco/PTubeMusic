@@ -139,36 +139,6 @@ val LoudnessLevelKey = stringPreferencesKey("loudnessLevel")
 val BaseBoostDbKey = intPreferencesKey("baseBoostDb")
 const val DEFAULT_BASE_BOOST_DB = 0
 
-// 더 이상 읽지 않음(이전 버전): 프로세서 게인으로 덕킹을 상쇄하던 보상량 (단위: dB, 0~20).
-val DuckBoostDbKey = intPreferencesKey("duckBoostDb")
-const val DEFAULT_DUCK_BOOST_DB = 10
-
-// 더 이상 읽지 않음(이전 버전): 안내음 대응 모드 (0 = 차량 기본, 1 = 볼륨 보상, 2 = 덕킹 회피).
-// 덕킹 회피 코드가 남아 있는 동안 컴파일되도록 상수만 둔다(항상 OFF).
-val NavPromptModeKey = intPreferencesKey("navPromptMode")
-const val NAV_PROMPT_MODE_OFF = 0
-const val NAV_PROMPT_MODE_BOOST = 1
-const val NAV_PROMPT_MODE_AVOID = 2
-const val DEFAULT_NAV_PROMPT_MODE = NAV_PROMPT_MODE_OFF
-
-// 티맵 보정: 평소 음악을 player.volume 으로 depth dB 낮춰 두었다가, 내비 안내 usage 소리가 나는 동안
-// 1.0 으로 올려 차량(앰프)이 줄인 만큼 되돌린다(playback/NavGainController).
-val NavCompEnabledKey = booleanPreferencesKey("navCompEnabled")
-val NavCompDepthDbKey = intPreferencesKey("navCompDepthDb")
-val NavCompAttackDelayMsKey = intPreferencesKey("navCompAttackDelayMs")
-val NavCompAttackMsKey = intPreferencesKey("navCompAttackMs")
-val NavCompHoldMsKey = intPreferencesKey("navCompHoldMs")
-val NavCompReleaseMsKey = intPreferencesKey("navCompReleaseMs")
-
-// 맞추기 답을 준 시점의 Build.FINGERPRINT. 차량 소프트웨어가 바뀌면 다시 맞추라고 알린다.
-val NavCompCalibFingerprintKey = stringPreferencesKey("navCompCalibFingerprint")
-const val DEFAULT_NAV_COMP_ENABLED = false
-const val DEFAULT_NAV_COMP_DEPTH_DB = 10
-const val DEFAULT_NAV_COMP_ATTACK_DELAY_MS = 0
-const val DEFAULT_NAV_COMP_ATTACK_MS = 40
-const val DEFAULT_NAV_COMP_HOLD_MS = 450
-const val DEFAULT_NAV_COMP_RELEASE_MS = 800
-
 enum class LoudnessLevel(
     val targetLufs: Float
 ) {

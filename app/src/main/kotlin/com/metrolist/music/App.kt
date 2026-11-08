@@ -25,7 +25,6 @@ import coil3.request.crossfade
 import coil3.annotation.ExperimentalCoilApi
 import coil3.network.DeDupeConcurrentRequestStrategy
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
-import com.metrolist.music.automotive.ArtDiag
 import com.metrolist.music.utils.ImageHttpClient
 import com.metrolist.innertube.YouTube
 import com.metrolist.innertube.models.ArtistConjunctions
@@ -96,6 +95,12 @@ class App :
         // Initialize cipher deobfuscator for WEB_REMIX streaming
         CipherDeobfuscator.initialize(this)
 
+        // 이미 설치된 릴리즈의 업데이트 파일(앱 전용 사본·다운로드 폴더 저장본)을 지운다
+        com.metrolist.music.update.AppUpdater.cleanup(this)
+
+        // 없앤 기능(진단 기록·티맵 보정)이 예전 빌드에서 남긴 파일·설정을 지운다
+        applicationScope.launch(Dispatchers.IO) { deleteRemovedFeatureData() }
+
         // Pre-read Coil cache size on background to avoid runBlocking in newImageLoader
         applicationScope.launch(Dispatchers.IO) {
             cachedCoilCacheSize = dataStore.data.map { it[MaxImageCacheSizeKey] ?: 512 }.first()
@@ -152,6 +157,13 @@ class App :
                 Timber.tag("YtdlpInit").e(e, "yt-dlp 초기화 실패")
             }
         }
+    }
+
+    /** 없앤 기능(오디오 진단 기록, 서라운드 인식 실험, 티맵 보정)이 예전 빌드에서 남긴 파일·설정을 지운다. */
+    private fun deleteRemovedFeatureData() {
+        runCatching { File(filesDir, "audio_diag").deleteRecursively() }
+        runCatching { deleteSharedPreferences("audio_diag") }
+        runCatching { deleteSharedPreferences("nav_comp") }
     }
 
     private suspend fun initializeSettings() {
@@ -372,8 +384,6 @@ class App :
                         ),
                     )
                 }
-                // 진단 리포트 [썸네일] 섹션용 성공·실패 집계
-                eventListenerFactory(ArtDiag.coilEventListenerFactory)
                 // 차량: RGB_565(픽셀당 2바이트)로 디코딩 → 기본 ARGB_8888(4바이트) 대비
                 // 비트맵 메모리·GPU 업로드 대역폭 절반. 앨범아트는 알파가 없어 화질 차이 미미하고
                 // 스크롤 중 디코딩 부하가 크게 줄어 렉이 완화된다.

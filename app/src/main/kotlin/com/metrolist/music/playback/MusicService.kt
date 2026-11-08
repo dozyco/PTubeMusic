@@ -142,9 +142,6 @@ import com.metrolist.music.constants.HideExplicitKey
 import com.metrolist.music.constants.HideVideoSongsKey
 import com.metrolist.music.constants.HistoryDuration
 import com.metrolist.music.constants.LastFMUseNowPlaying
-import com.metrolist.music.automotive.AudioDiag
-import com.metrolist.music.constants.NAV_PROMPT_MODE_AVOID
-import com.metrolist.music.constants.NAV_PROMPT_MODE_OFF
 import com.metrolist.music.constants.MediaSessionConstants
 import com.metrolist.music.constants.MediaSessionConstants.CommandAddToTargetPlaylist
 import com.metrolist.music.constants.MediaSessionConstants.CommandToggleLike
@@ -307,29 +304,11 @@ class MusicService :
     private var reentrantFocusGain = false
     private var pausingForFocusLoss = false
 
-    // 덕킹 회피(AVOID) 모드는 더 이상 켜지지 않는다(항상 OFF). 아래 회피 코드는 후속 커밋에서 지운다.
-    @Volatile
-    private var navPromptMode = NAV_PROMPT_MODE_OFF
-
-    // 티맵 보정이 켜져 있는 동안만 돈다(다른 앱 안내음·차량 경고음·끼어들기 감시).
-    private var navPromptWatcher: NavPromptWatcher? = null
-    // 덕킹 회피 모드에서 -2 를 받고도 재생을 유지하는 중(포커스는 시스템이 안내 후 돌려줌)
-    private var yieldingToPrompt = false
-    // 양보 뒤 안내음이 한 번이라도 재생됐는지. 확인되지 않으면 YIELD_CONFIRM_MS 뒤 양보를 취소한다.
-    private var promptSeenDuringYield = false
-    private var yieldConfirmJob: Job? = null
-    // 양보 중 모드가 바뀌어 미뤄 둔 포커스 요청 교체
-    private var pendingFocusRequestSwap = false
-
-    // 플레이어 최종 volume = 기본(사용자 슬라이더×수면 타이머×음소거) × navGain × 크로스페이드 배수.
+    // 플레이어 최종 volume = 기본(사용자 슬라이더×수면 타이머×음소거) × 크로스페이드 배수.
     // 모두 메인 스레드에서만 바꾸고, player.volume 은 applyPlayerVolumes() 에서만 쓴다(새 플레이어의 첫 값과
     // 크로스페이드 준비 중 무음은 예외).
-    // navGain 은 티맵 보정(NavGainController)의 배수로, 평소 10^(-H/20), 티맵 소리 동안 1.0.
-    private var navGain = 1f
     private var xfInGain = 1f
     private var xfOutGain = 0f
-    private var lastReportedBase = -1f
-    private lateinit var navGainController: NavGainController
 
     // 모든 포커스 요청이 같은 리스너를 써야 시스템에서 같은 클라이언트로 취급돼, 요청 객체를
     // 바꿔도 이전 등록이 따로 남지 않는다.
@@ -383,6 +362,10 @@ class MusicService :
             database.format(mediaMetadata?.id)
         }
 
+    // P.Log 음질 줄(세션 extras)의 출처 — 스트림 확보 직후 저장되는 FormatEntity, 캐시 재생이면 예전에 저장된 값
+    private var qualityFormat: FormatEntity? = null
+    private var publishedQuality: PlaybackQuality? = null
+
     lateinit var playerVolume: MutableStateFlow<Float>
     val isMuted = MutableStateFlow(false)
     private val sleepTimerVolumeMultiplier = MutableStateFlow(1f)
@@ -411,20 +394,15 @@ class MusicService :
 
     private fun applyEffectiveVolume() = applyPlayerVolumes()
 
-    /** 모든 플레이어 volume 을 쓰는 유일한 곳(메인 스레드). 진단에는 navGain 을 뺀 기본 volume 만 알린다. */
+    /** 모든 플레이어 volume 을 쓰는 유일한 곳(메인 스레드). */
     private fun applyPlayerVolumes() {
         if (!::player.isInitialized) return
-        val base = if (::playerVolume.isInitialized) calculateEffectiveVolume() else 1f
-        val volume = base * navGain
+        val volume = if (::playerVolume.isInitialized) calculateEffectiveVolume() else 1f
         if (isCrossfading) {
             player.volume = volume * xfInGain
             fadingPlayer?.volume = volume * xfOutGain
         } else {
             player.volume = volume
-        }
-        if (base != lastReportedBase) {
-            lastReportedBase = base
-            AudioDiag.setPlayerVolume(base)
         }
     }
 
@@ -581,11 +559,6 @@ class MusicService :
     // pot 만 거부된 곡이 서로 다른 곡 2개 이상일 때만 전역 pot 생략을 건다(한 곡의 일시적 거부로 켜지 않게)
     private val potRejectionEvidence = PotRejectionEvidence(clock = android.os.SystemClock::elapsedRealtime)
     private val resolveSettleGate = ResolveSettleGate(settleMs = RESOLVE_SETTLE_MS)
-    private val streamLoadDiagnostics =
-        StreamLoadDiagnostics(streamUrlTracker) { line ->
-            AudioDiag.event(line)
-            com.metrolist.music.automotive.LogBuffer.log(line)
-        }
 
     // 재생할 수 없는 라이브 id 를 기억해, 다시 만나면 네트워크 없이 바로 건너뛴다(방송 중 Station 은 24시간,
     // 공개 예정·종료 직후·프리미어는 곧 재생될 수 있어 LIVE_TENTATIVE_TTL_MS 만)
@@ -770,25 +743,8 @@ class MusicService :
                     MediaNotification.Provider.NotificationChannelInfo(CHANNEL_ID, getString(R.string.music_player))
             },
         )
-        // 티맵 보정의 쉬는 레벨(-H dB)을 첫 플레이어를 만들기 전에 정해 둔다. createExoPlayer 가 prepare/재생
-        // 전에 기본×navGain 을 걸어 두므로, 켜 둔 상태로 시작해도 0 dB 로 크게 나왔다가 줄어드는 일이 없다.
+        // createExoPlayer 가 prepare/재생 전에 사용자 볼륨을 걸 수 있게 플레이어보다 먼저 만든다
         playerVolume = MutableStateFlow((startupPrefs!![PlayerVolumeKey] ?: 1f).coerceIn(0f, 1f))
-        // 서라운드 표시(티맵 보정 조건)를 진단 기록이 꺼져 있어도 읽어 두도록 먼저 초기화한다
-        AudioDiag.init(this)
-        navGainController =
-            NavGainController(
-                onGain = { gain ->
-                    navGain = gain
-                    applyPlayerVolumes()
-                },
-                onEvent = AudioDiag::event,
-                onActiveChanged = AudioDiag::onNavComp,
-            )
-        startupPrefs!!.toNavCompConfig().let { cfg ->
-            navGainController.configure(cfg, initial = true)
-            // 아직 레벨 프레임이 없으므로 시작 시의 쉬는 레벨은 '줄어듦'으로 잡히지 않는다
-            AudioDiag.setNavCompRest(cfg.restDb)
-        }
         player = createExoPlayer(prefs = startupPrefs!!)
         player.addListener(this@MusicService)
         sleepTimer =
@@ -803,10 +759,6 @@ class MusicService :
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         setupAudioFocusRequest()
         applyPlayerVolumes()
-        scope.launch {
-            // 진단을 켜고 끌 때 미디어센터의 "소리 줄어듦 표시" 버튼을 넣고 뺀다
-            AudioDiag.enabledFlow.collect { updateNotification() }
-        }
 
         mediaLibrarySessionCallback.apply {
             service = this@MusicService
@@ -870,6 +822,12 @@ class MusicService :
         scope.launch(Dispatchers.IO) {
             delay(3000)
             YTPlayerUtils.prewarmPoToken()
+        }
+
+        // 차에서는 앱 화면보다 미디어센터로 쓰므로 재생 서비스가 뜰 때도 새 릴리즈를 확인한다(6시간에 한 번, GitHub 요청만)
+        scope.launch {
+            delay(60_000)
+            com.metrolist.music.update.AppUpdater.maybeCheckInBackground(this@MusicService)
         }
 
         initializeCast()
@@ -1055,6 +1013,11 @@ class MusicService :
             setupAudioNormalization()
         }
 
+        currentFormat.collectLatest(scope) { format ->
+            qualityFormat = format
+            refreshQualityExtras()
+        }
+
         // 사용자 기본 부스트 설정 변경 감지 → 캐시 갱신 + 즉시 반영
         dataStore.data
             .map { (it[com.metrolist.music.constants.BaseBoostDbKey] ?: com.metrolist.music.constants.DEFAULT_BASE_BOOST_DB) }
@@ -1065,20 +1028,6 @@ class MusicService :
                 applyCachedAudioNormalizationNow()
                 setupAudioNormalization()
             }
-
-        // 티맵 보정 설정 → 컨트롤러(쉬는 레벨은 미끄러지듯 옮김)와 감시기 켜기/끄기
-        dataStore.data
-            .map { it.toNavCompConfig() }
-            .distinctUntilChanged()
-            .collectLatest(scope) { applyNavCompConfig(it) }
-
-        // 맞추기 카드의 「비교: 보정 잠시 끄기」
-        NavCompState.bypass.collect(scope) { navGainController.setBypass(it) }
-
-        // 차량 서라운드를 끄면 차가 음악을 줄이지 않으므로 '끔'으로 표시돼 있으면 올리지 않는다(쉬는 레벨은 그대로)
-        AudioDiag.surroundTagFlow.collect(scope) { tag ->
-            navGainController.setBoostAllowed(tag != AudioDiag.SURROUND_OFF)
-        }
 
         combine(
             dataStore.data.map { it[AudioOffload] ?: false },
@@ -1147,8 +1096,6 @@ class MusicService :
                 player = newPlayer
                 _playerFlow.value = newPlayer
                 applyPlayerVolumes()
-                // 옛 플레이어의 재생 끝은 리스너를 뗀 뒤라 오지 않는다 — 새 플레이어 기준으로 맞춘다
-                syncPlayingState()
 
                 Timber.tag("MusicService").i("Player recreated with AudioTrackPlaybackParams: $useAudioTrackParams")
             }
@@ -1529,11 +1476,8 @@ class MusicService :
             }
         }
         player.addAnalyticsListener(PlaybackStatsListener(false, this@MusicService))
-        player.addAnalyticsListener(AudioDiag.analyticsListener)
-        // 살리지 못한 스트림 로드 오류(응답 코드·바이트 위치·몇 번째 요청·해석 후 경과)를 진단에 남긴다
-        player.addAnalyticsListener(streamLoadDiagnostics)
-        // prepare/재생 전에 지금 volume(기본×티맵 보정 쉬는 레벨)을 건다. 새 플레이어가 1.0 으로 크게 시작하지 않게 한다.
-        player.volume = (if (::playerVolume.isInitialized) calculateEffectiveVolume() else 1f) * navGain
+        // prepare/재생 전에 지금 volume 을 건다. 새 플레이어가 1.0 으로 크게 시작하지 않게 한다.
+        player.volume = if (::playerVolume.isInitialized) calculateEffectiveVolume() else 1f
 
         // Cleanup handled manually in onDestroy/release
         _playerFlow.value = player
@@ -1552,87 +1496,16 @@ class MusicService :
                         .build(),
                 ).setOnAudioFocusChangeListener(audioFocusListener)
                 .setAcceptsDelayedFocusGain(true)
-                // setWillPauseWhenDucked(true)면 AAOS(CarAudioFocus)는 내비 안내 때 덕킹 대신
-                // LOSS_TRANSIENT(-2)를 보내고 우리를 포커스 보유자에서 뺀다(폴스타4 실차 확인).
-                // 보유자가 아니면 CarDucking 이 미디어 버스를 덕킹 대상에 넣지 않으므로, 덕킹 회피
-                // 모드에서만 이 플래그를 켜고 -2 를 받아도 안내음이면 멈추지 않는다(handleAudioFocusChange).
-                .setWillPauseWhenDucked(navPromptMode == NAV_PROMPT_MODE_AVOID)
                 .build()
     }
 
-    /** 티맵 보정 설정 반영: 컨트롤러에 넘기고, 켜져 있을 때만 다른 앱 소리 감시기를 돌린다. */
-    private fun applyNavCompConfig(cfg: NavCompConfig) {
-        navGainController.configure(cfg)
-        AudioDiag.setNavCompRest(cfg.restDb)
-        if (cfg.enabled) {
-            if (navPromptWatcher == null) {
-                navPromptWatcher = NavPromptWatcher(audioManager, navPromptListener).also { it.start() }
-            }
-        } else {
-            navPromptWatcher?.stop()
-            navPromptWatcher = null
-        }
-        AudioDiag.setNavCompConfig(cfg.label, if (cfg.enabled) "보정${cfg.depthDb}dB" else "끔")
-    }
-
-    private fun swapAudioFocusRequest() {
-        pendingFocusRequestSwap = false
-        // 등록되지 않은 요청을 반납해도 아무 일도 없으므로, 일시 손실·지연 대기 중이어도 일단 반납한다
-        audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
-        hasAudioFocus = false
-        setupAudioFocusRequest()
-        if (player.playWhenReady || wasPlayingBeforeAudioFocusLoss) {
-            // 통화 중이면 DELAYED 를 받고, 끝나면 GAIN 이 와서 핸들러가 재개한다
-            if (requestAudioFocus() && wasPlayingBeforeAudioFocusLoss && !player.isPlaying) {
-                wasPlayingBeforeAudioFocusLoss = false
-                if (castConnectionHandler?.isCasting?.value != true) player.play()
-            }
-        }
-    }
-
-    /** 덕킹 회피 양보를 그만두고 일반 일시 손실처럼 멈춘다. 시스템이 포커스를 돌려주면(GAIN) 재개된다. */
-    private fun abortYield(reason: String) {
-        yieldConfirmJob?.cancel()
-        yieldConfirmJob = null
-        if (!yieldingToPrompt) return
-        yieldingToPrompt = false
-        wasPlayingBeforeAudioFocusLoss = player.playWhenReady || wasPlayingBeforeAudioFocusLoss
-        if (player.playWhenReady) pauseForFocusLoss()
-        AudioDiag.onYieldAborted(reason)
-    }
-
-    private val navPromptListener =
-        object : NavPromptWatcher.Listener {
-            override fun onPromptActiveChanged(active: Boolean, usages: Set<String>) {
-                if (active && yieldingToPrompt) promptSeenDuringYield = true
-            }
-
-            override fun onInterruptionChanged(active: Boolean, reason: String) {
-                AudioDiag.event("끼어들기 ${if (active) "감지" else "끝"}${if (reason.isNotEmpty()) ": $reason" else ""}")
-                // 덕킹 회피로 재생을 유지하던 중 통화·음성비서가 시작됨 → 원래의 일시 손실처럼 멈춘다
-                if (active && yieldingToPrompt) abortYield(reason)
-            }
-
-            override fun onNavGuidanceChanged(active: Boolean) = navGainController.onNavActive(active)
-
-            override fun onCarSoundChanged(active: Boolean) = navGainController.onCarSound(active)
-        }
-
     private fun handleAudioFocusChange(focusChange: Int) {
-        com.metrolist.music.automotive.LogBuffer.log("오디오포커스 변경: focusChange=$focusChange (LOSS=-1, LOSS_TRANSIENT=-2, CAN_DUCK=-3, GAIN=1)")
-        AudioDiag.onFocusChange(
-            focusChange,
-            "playWhenReady=${player.playWhenReady} playing=${player.isPlaying} " +
-                "base=${"%.2f".format(java.util.Locale.US, calculateEffectiveVolume())} " +
-                "navGain=${"%.1f".format(java.util.Locale.US, navGainController.gainDb)}dB",
-        )
+        Timber.tag(TAG).d("audio focus change: %d (playWhenReady=%s)", focusChange, player.playWhenReady)
         when (focusChange) {
             AudioManager.AUDIOFOCUS_GAIN,
             AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
             -> {
                 hasAudioFocus = true
-                yieldingToPrompt = false
-                yieldConfirmJob?.cancel()
                 audioFocusVolumeMultiplier.value = 1f
 
                 if (wasPlayingBeforeAudioFocusLoss && !player.isPlaying && !reentrantFocusGain) {
@@ -1651,14 +1524,10 @@ class MusicService :
 
                 applyEffectiveVolume()
                 lastAudioFocusState = focusChange
-                // 양보 중에 미뤄 둔 모드 전환(포커스 요청 교체)을 이제 처리한다
-                if (pendingFocusRequestSwap) swapAudioFocusRequest()
             }
 
             AudioManager.AUDIOFOCUS_LOSS -> {
                 hasAudioFocus = false
-                yieldingToPrompt = false
-                yieldConfirmJob?.cancel()
                 audioFocusVolumeMultiplier.value = 1f
                 // 영구 손실은 다른 미디어 소스가 포커스를 가져간 것 — 나중에 자동 재개하지 않는다.
                 wasPlayingBeforeAudioFocusLoss = false
@@ -1667,35 +1536,12 @@ class MusicService :
                 }
                 // hasAudioFocus 를 이미 내렸으므로 abandonAudioFocus() 의 가드를 거치지 않고 직접 반납한다.
                 audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
-                if (pendingFocusRequestSwap) {
-                    pendingFocusRequestSwap = false
-                    setupAudioFocusRequest()
-                }
                 lastAudioFocusState = focusChange
             }
 
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 hasAudioFocus = false
                 audioFocusVolumeMultiplier.value = 1f
-                val watcher = navPromptWatcher
-                watcher?.refreshMode()
-                if (navPromptMode == NAV_PROMPT_MODE_AVOID && watcher != null && !watcher.interruptionActive) {
-                    // 덕킹 회피: willPauseWhenDucked 로 바뀐 -2 는 대부분 내비 안내음이다. 멈추지 않고
-                    // 포커스만 양보해 차량이 음악을 덕킹하지 않게 한다. 통화·음성비서가 감지되거나
-                    // 정해진 시간 안에 안내음이 확인되지 않으면 그때 멈춘다(abortYield).
-                    // 안내가 끝나면 시스템이 GAIN 을 돌려준다.
-                    yieldingToPrompt = true
-                    promptSeenDuringYield = watcher.promptActive
-                    AudioDiag.onYield()
-                    yieldConfirmJob?.cancel()
-                    yieldConfirmJob =
-                        scope.launch {
-                            delay(YIELD_CONFIRM_MS)
-                            if (yieldingToPrompt && !promptSeenDuringYield) abortYield("안내음 미감지")
-                        }
-                    lastAudioFocusState = focusChange
-                    return
-                }
                 // isPlaying 이 아니라 playWhenReady 기준: 버퍼링 중에 손실되면 isPlaying=false 라
                 // 멈추지도 복귀 대상으로 기억하지도 않아, 버퍼링이 끝나면 포커스 없이 재생됐다.
                 // GAIN 직후 지연 재개(300ms)를 기다리는 사이 다시 손실되면 재개 의도를 유지한다.
@@ -1709,8 +1555,7 @@ class MusicService :
 
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                 // AAOS 는 RECEIVE_CAR_AUDIO_DUCKING_EVENTS(시스템 권한)가 없는 앱에 이 콜백을 보내지 않는다.
-                // 앱은 볼륨을 낮추지 않는다. 티맵 보정은 포커스가 아니라 감시기 에지로만 움직인다.
-                com.metrolist.music.automotive.LogBuffer.log("덕킹 요청(CAN_DUCK) 수신 — 볼륨 그대로")
+                // 앱은 볼륨을 낮추지 않는다.
                 lastAudioFocusState = focusChange
             }
 
@@ -1734,21 +1579,9 @@ class MusicService :
 
     private fun requestAudioFocus(): Boolean {
         if (hasAudioFocus) return true
-        // 덕킹 회피로 양보 중이면 다시 요청하지 않는다. 우리는 시스템에 일시 손실자로 남아 있어 안내가
-        // 끝나면 GAIN 이 오고, 지금 요청하면 안내 중인 앱(티맵)이 포커스를 영구히 잃는다.
-        if (yieldingToPrompt) return true
-
-        // 일시 손실 중 미뤄 둔 모드 전환이 남아 있으면 새 플래그의 요청으로 바꿔서 요청한다
-        // (사용자가 직접 재생해 GAIN 없이 포커스를 다시 얻는 경우)
-        if (pendingFocusRequestSwap) {
-            pendingFocusRequestSwap = false
-            audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
-            setupAudioFocusRequest()
-        }
 
         audioFocusRequest?.let { request ->
             val result = audioManager.requestAudioFocus(request)
-            AudioDiag.onFocusRequest(result)
             hasAudioFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
             return hasAudioFocus
         }
@@ -1756,16 +1589,10 @@ class MusicService :
     }
 
     private fun abandonAudioFocus() {
-        // 일시 손실·양보·DELAYED 대기 중에도 시스템에 등록이 남아 있으므로 플래그와 무관하게 반납한다
+        // 일시 손실·DELAYED 대기 중에도 시스템에 등록이 남아 있으므로 플래그와 무관하게 반납한다
         // (등록되지 않은 요청의 반납은 아무 일도 하지 않는다)
-        yieldConfirmJob?.cancel()
         audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
         hasAudioFocus = false
-        yieldingToPrompt = false
-        if (pendingFocusRequestSwap) {
-            pendingFocusRequestSwap = false
-            setupAudioFocusRequest()
-        }
     }
 
     private fun clearPersistedQueueFiles() {
@@ -1879,22 +1706,9 @@ class MusicService :
     }
 
     private fun updateNotification(isLiked: Boolean? = currentSong.value?.song?.let { if (it.isEpisode) it.inLibrary != null else it.liked }) {
-        // 오디오 진단 중에는 미디어센터 맨 앞에 "소리 줄어듦 표시" 버튼을 둔다(동승자·정차 후 사용).
-        val diagButtons =
-            if (AudioDiag.enabled) {
-                listOf(
-                    CommandButton
-                        .Builder()
-                        .setDisplayName("소리 줄어듦 표시")
-                        .setIconResId(R.drawable.bug_report)
-                        .setSessionCommand(MediaSessionConstants.CommandDiagMark)
-                        .build(),
-                )
-            } else {
-                emptyList()
-            }
+        // 미디어센터 재생 화면의 첫 버튼(이전곡 왼쪽)은 언제나 좋아요다(사용자 요청 2026-10-24) — 다른 버튼을 그 앞에 넣지 말 것.
         mediaSession?.setCustomLayout(
-            diagButtons + listOf(
+            listOf(
                 CommandButton
                     .Builder()
                     .setDisplayName(
@@ -1907,7 +1721,7 @@ class MusicService :
                         ),
                     ).setIconResId(if (isLiked == true) R.drawable.ic_heart else R.drawable.ic_heart_outline)
                     .setSessionCommand(CommandToggleLike)
-                    .setEnabled(currentSong.value != null)
+                    // 비활성 버튼은 Media3 가 미디어센터 버튼에서 빼 버려 첫 칸을 다른 버튼이 차지하므로 늘 켜 둔다(toggleLike 참고)
                     .build(),
                 CommandButton
                     .Builder()
@@ -1951,6 +1765,22 @@ class MusicService :
                     .build(),
             ),
         )
+    }
+
+    /**
+     * P.Log 가 읽는 음질 키(세션 extras)를 지금 곡에 맞춘다. 곡이 바뀌어 저장된 포맷이 옛 곡 것이거나 재생이 끝났으면
+     * 키를 지운다 — 새 곡의 포맷이 DB 에 들어오면 [currentFormat] 이 다시 불러 채운다. 바뀐 게 없으면 보내지 않는다.
+     */
+    private fun refreshQualityExtras() {
+        val session = mediaSession ?: return
+        val currentMediaId = player.currentMediaItem?.mediaId
+        val quality =
+            qualityFormat
+                ?.takeIf { it.id == currentMediaId && player.playbackState != Player.STATE_ENDED }
+                ?.let(PlaybackQuality::from)
+        if (quality == publishedQuality) return
+        publishedQuality = quality
+        session.setSessionExtras(QualityExtras.merge(session.sessionExtras, quality, System.currentTimeMillis()))
     }
 
     /**
@@ -2496,14 +2326,8 @@ class MusicService :
     }
 
     fun toggleLike() {
-        com.metrolist.music.automotive.LogBuffer.log("toggleLike() 호출됨")
         scope.launch {
-            val songToToggle = currentSong.first()
-            com.metrolist.music.automotive.LogBuffer.log("toggleLike: currentSong=${songToToggle?.song?.id}, title=${songToToggle?.song?.title}, liked=${songToToggle?.song?.liked}")
-            if (songToToggle == null) {
-                com.metrolist.music.automotive.LogBuffer.log("toggleLike: currentSong이 null이라 아무 동작 안 함")
-                return@launch
-            }
+            val songToToggle = currentSong.first() ?: insertCurrentSong() ?: return@launch
             songToToggle.let { librarySong ->
                 val songEntity = librarySong.song
 
@@ -2513,8 +2337,6 @@ class MusicService :
                     return@let
                 }
 
-                com.metrolist.music.automotive.LogBuffer.log("toggleLike: 토글 시작, 현재 liked=${songEntity.liked} → 새 liked=${!songEntity.liked}")
-
                 val song = songEntity.toggleLike()
 
                 updateNotification(isLiked = song.liked)
@@ -2523,7 +2345,6 @@ class MusicService :
                 database.query {
                     update(song)
                     syncUtils.likeSong(song)
-                    com.metrolist.music.automotive.LogBuffer.log("toggleLike: syncUtils.likeSong() 호출 완료, songId=${song.id}, liked=${song.liked}")
 
                     if (dataStore.get(AutoDownloadOnLikeKey, false) && song.liked) {
                         val downloadRequest =
@@ -2542,6 +2363,18 @@ class MusicService :
                 }
                 currentMediaMetadata.value = player.currentMetadata
             }
+        }
+    }
+
+    /**
+     * 스트림 확보(recoverSong) 전이라 아직 DB 에 없는 지금 곡을 큐의 정보로 넣고 돌려준다. 처음 듣는 라디오 곡에서도
+     * 좋아요가 되게 하려는 것으로 로컬 저장만 한다(요청 없음). 길이 등은 이후 recoverSong 이 채운다.
+     */
+    private suspend fun insertCurrentSong(): Song? {
+        val metadata = player.currentMetadata ?: return null
+        return withContext(Dispatchers.IO) {
+            database.insert(metadata)
+            database.song(metadata.id).first()
         }
     }
 
@@ -2615,7 +2448,6 @@ class MusicService :
      * 오디오 오프로드 중에는 AudioProcessor 가 우회되므로 LoudnessEnhancer 로 폴백.
      */
     private fun setEffectiveLoudnessGain(totalGainMb: Int) {
-        AudioDiag.onGainApplied(totalGainMb, viaEnhancer = offloadActiveCached)
         if (!offloadActiveCached) {
             synchronized(playerVolumeProcessors) {
                 playerVolumeProcessors.values.forEach {
@@ -2918,6 +2750,8 @@ class MusicService :
             }
         }
         lastTransitionedMediaId = mediaItem?.mediaId
+        // 옛 곡의 음질 키를 바로 지운다(같은 곡 반복이면 그대로 둔다)
+        refreshQualityExtras()
         initialBufferRecoveryJob?.cancel()
         initialBufferRecoveryJob = null
         initialBufferRecoveryAttemptedMediaId = null
@@ -3013,6 +2847,7 @@ class MusicService :
         @Player.State playbackState: Int,
     ) {
         updateInitialBufferRecovery(playbackState)
+        refreshQualityExtras()
 
         if (playbackState == Player.STATE_ENDED) {
             // Check sleep timer guard - don't autoplay/repeat if sleep timer will pause
@@ -3167,15 +3002,6 @@ class MusicService :
             }
     }
 
-    /**
-     * 진단에 지금 재생 상태를 알린다(메인 스레드). 플레이어를 바꿔 끼우면 새 플레이어의 '변화'만 들어오므로
-     * 바꿔 낀 곳·크로스페이드가 끝난 곳에서도 부른다. 크로스페이드 중에는 사라지는 플레이어 소리도 음악으로 센다.
-     */
-    private fun syncPlayingState() {
-        val fadingAudible = isCrossfading && fadingPlayer?.isPlaying == true
-        AudioDiag.setPlaying(player.isPlaying || fadingAudible)
-    }
-
     override fun onEvents(
         player: Player,
         events: Player.Events,
@@ -3208,7 +3034,6 @@ class MusicService :
         }
 
         if (events.containsAny(Player.EVENT_IS_PLAYING_CHANGED)) {
-            syncPlayingState()
             updateWidgetUI(player.isPlaying)
             if (player.isPlaying) {
                 discordIntentionalDisconnect = false
@@ -3462,12 +3287,7 @@ class MusicService :
 
     override fun onPlayerError(error: PlaybackException) {
         super.onPlayerError(error)
-        // 차량에서는 logcat 을 볼 수 없으므로 재생 실패 사유를 진단 기록(파일 저장)과 디버그 로그에 남긴다
-        val causes = generateSequence(error as Throwable) { it.cause }.take(4)
-            .joinToString(" ← ") { "${it.javaClass.simpleName}: ${it.message?.take(160)}" }
-        val failedId = player.currentMediaItem?.mediaId
-        AudioDiag.event("재생 오류 [${error.errorCodeName}] $failedId | $causes")
-        com.metrolist.music.automotive.LogBuffer.log("재생 오류 [${error.errorCodeName}] $failedId | $causes")
+        Timber.tag(TAG).w(error, "playback error [%s] %s", error.errorCodeName, player.currentMediaItem?.mediaId)
 
         if (!playerInitialized.value) {
             Timber.tag(TAG).e(error, "Player error occurred but player not initialized")
@@ -4026,7 +3846,6 @@ class MusicService :
         muted: Boolean,
     ) {
         super.onDeviceVolumeChanged(volume, muted)
-        AudioDiag.onDeviceVolume(volume, muted)
         val pauseOnMute = dataStore.get(PauseOnMute, false)
 
         if ((volume == 0 || muted) && pauseOnMute) {
@@ -4080,10 +3899,8 @@ class MusicService :
             ).setCacheWriteDataSinkFactory(null)
             .setFlags(FLAG_IGNORE_CACHE_ON_ERROR)
 
-    private fun streamDiag(message: String) {
-        AudioDiag.event(message)
-        com.metrolist.music.automotive.LogBuffer.log(message)
-    }
+    /** 스트림 확보·재생 중 복구 경과. logcat 에만 남긴다. */
+    private fun logStream(message: String) = Timber.tag(TAG).i(message)
 
     /**
      * googlevideo 403/410 을 로더 스레드에서 그 자리에서 살린다(오류가 플레이어까지 가지 않음).
@@ -4112,7 +3929,7 @@ class MusicService :
                 return when (action) {
                     ForbiddenStreamDecider.Action.RETRY_WITHOUT_POT -> {
                         val url = StreamUrlParams.remove(failure.url, "pot")
-                        streamDiag("HTTP ${failure.responseCode}: $where — pot 붙인 새 URL 거부, pot 빼고 다시 시도")
+                        logStream("HTTP ${failure.responseCode}: $where — pot 붙인 새 URL 거부, pot 빼고 다시 시도")
                         streamUrlTracker.register(
                             url,
                             snapshot.meta.copy(hasPot = false, variant = StreamUrlTracker.VARIANT_NO_POT),
@@ -4125,7 +3942,7 @@ class MusicService :
                             // pot 없는 URL 이 받던 도중 거부됨 = pot 생략이 틀렸다는 증거 → 억제를 풀고 이번 갱신부터 pot 을 붙인다
                             potRejectionEvidence.reset()
                             if (YTPlayerUtils.clearStreamPotSuppression()) {
-                                streamDiag("pot 없는 URL 재생 중 거부: ${failure.mediaId} — pot 생략 해제")
+                                logStream("pot 없는 URL 재생 중 거부: ${failure.mediaId} — pot 생략 해제")
                             }
                         }
                         refreshSameFormatUrl(failure, snapshot, where, shared)
@@ -4150,13 +3967,13 @@ class MusicService :
                                 songUrlCache.replaceUrl(id, replacement.failedUrl, replacement.url, onlyIfPresent = true)
                                 if (potRejectionEvidence.record(id)) {
                                     YTPlayerUtils.suppressStreamPot(STREAM_POT_SUPPRESS_MS)
-                                    streamDiag("pot 없이 통과: $id — 여러 곡에서 반복, ${STREAM_POT_SUPPRESS_MS / 60_000}분간 pot 생략")
+                                    logStream("pot 없이 통과: $id — 여러 곡에서 반복, ${STREAM_POT_SUPPRESS_MS / 60_000}분간 pot 생략")
                                 } else {
-                                    streamDiag("pot 없이 통과: $id — 이 곡만 pot 없는 URL 사용(전역 억제는 보류)")
+                                    logStream("pot 없이 통과: $id — 이 곡만 pot 없는 URL 사용(전역 억제는 보류)")
                                 }
                             }
-                            rejected -> streamDiag("pot 없이도 거부: $id ($cause) — URL 자체 거부, 기존 복구로")
-                            else -> streamDiag("pot 없는 URL 열기 실패: $id ($cause) — 기존 복구로")
+                            rejected -> logStream("pot 없이도 거부: $id ($cause) — URL 자체 거부, 기존 복구로")
+                            else -> logStream("pot 없는 URL 열기 실패: $id ($cause) — 기존 복구로")
                         }
 
                     ForbiddenStreamDecider.Action.REFRESH_SAME_FORMAT -> {
@@ -4175,10 +3992,10 @@ class MusicService :
                             )
                         }
                         when {
-                            error == null -> streamDiag("같은 포맷 새 URL로 이어받기 성공: $id (끊김 없이 유지)")
-                            rejected -> streamDiag("같은 포맷 새 URL도 거부: $id ($cause) — 기존 복구로")
-                            code != null -> streamDiag("같은 포맷 새 URL 열기 실패: $id ($cause) — 새 URL 유지, 재시도")
-                            else -> streamDiag("같은 포맷 새 URL 열기 실패(네트워크): $id ($cause) — 새 URL 유지, 재시도")
+                            error == null -> logStream("같은 포맷 새 URL로 이어받기 성공: $id (끊김 없이 유지)")
+                            rejected -> logStream("같은 포맷 새 URL도 거부: $id ($cause) — 기존 복구로")
+                            code != null -> logStream("같은 포맷 새 URL 열기 실패: $id ($cause) — 새 URL 유지, 재시도")
+                            else -> logStream("같은 포맷 새 URL 열기 실패(네트워크): $id ($cause) — 새 URL 유지, 재시도")
                         }
                     }
 
@@ -4199,18 +4016,18 @@ class MusicService :
         joinable: kotlinx.coroutines.Deferred<StreamReplacement?>?,
     ): StreamReplacement? {
         val pending =
-            joinable?.also { streamDiag("HTTP ${failure.responseCode}: $where — 진행 중인 같은 포맷 갱신에 합류") }
+            joinable?.also { logStream("HTTP ${failure.responseCode}: $where — 진행 중인 같은 포맷 갱신에 합류") }
                 ?: run {
                     // 받던 파일의 길이를 모르면 새 URL 이 같은 파일인지 가릴 수 없다 → /player 를 보내지 않고 예산도 쓰지 않는다
                     if (snapshot.meta.contentLength == null) {
-                        streamDiag("같은 포맷 갱신 생략: ${failure.mediaId} 길이 정보 없음")
+                        logStream("같은 포맷 갱신 생략: ${failure.mediaId} 길이 정보 없음")
                         return null
                     }
                     if (Thread.currentThread().isInterrupted) {
                         throw java.io.InterruptedIOException("Load canceled before same-format refresh")
                     }
                     val ticket = sameFormatRefreshBudget.tryAcquire(failure.mediaId) ?: return null
-                    streamDiag("HTTP ${failure.responseCode}: $where — 재생 중 거부, 같은 포맷 새 URL 받는 중")
+                    logStream("HTTP ${failure.responseCode}: $where — 재생 중 거부, 같은 포맷 새 URL 받는 중")
                     // 로더가 취소돼도 결과를 잃지 않게 서비스 스코프(SupervisorJob)에서 돌린다
                     scope
                         .async(Dispatchers.IO) { resolveSameFormat(failure, snapshot, ticket) }
@@ -4244,12 +4061,12 @@ class MusicService :
                     if (!playerRequested.get()) sameFormatRefreshBudget.release(ticket)
                     throw error as? CancellationException ?: CancellationException("Same-format refresh canceled")
                 }
-                streamDiag("같은 포맷 갱신 실패: ${failure.mediaId} | ${error.javaClass.simpleName}: ${error.message?.take(120)}")
+                logStream("같은 포맷 갱신 실패: ${failure.mediaId} | ${error.javaClass.simpleName}: ${error.message?.take(120)}")
                 return null
             }
         val format = data.format
         if (!ForbiddenStreamDecider.isSameFile(snapshot.meta, format.itag, format.contentLength, format.lastModified)) {
-            streamDiag(
+            logStream(
                 "같은 포맷 갱신 거부: ${failure.mediaId} 파일이 다름 (itag ${snapshot.meta.itag}→${format.itag}, " +
                     "clen ${snapshot.meta.contentLength}→${format.contentLength}, lmt ${snapshot.meta.lastModified}→${format.lastModified})",
             )
@@ -4275,7 +4092,7 @@ class MusicService :
             data.streamExpiresInSeconds,
             onlyIfPresent = true,
         )
-        data.urlInfo?.let { streamDiag("새 URL: ${failure.mediaId} ${it.describe()}") }
+        data.urlInfo?.let { logStream("새 URL: ${failure.mediaId} ${it.describe()}") }
         return StreamReplacement(
             mediaId = failure.mediaId,
             failedUrl = failure.url,
@@ -4619,7 +4436,7 @@ class MusicService :
 
             // 재생할 수 없는 라이브로 기억된 곡은 네트워크 없이 바로 건너뛴다
             if (liveStreamMemory.isKnownLive(mediaId)) {
-                streamDiag("$LIVE_SKIP_MESSAGE: $mediaId (기억된 라이브, 요청 없음)")
+                logStream("$LIVE_SKIP_MESSAGE: $mediaId (기억된 라이브, 요청 없음)")
                 throw PlaybackException(
                     LIVE_SKIP_MESSAGE,
                     YTPlayerUtils.LiveStreamUnsupportedException(mediaId, hasHls = false, ongoing = true),
@@ -4673,11 +4490,10 @@ class MusicService :
                                 mediaId,
                                 if (throwable.ongoing) LIVE_ONGOING_TTL_MS else LIVE_TENTATIVE_TTL_MS,
                             )
-                            streamDiag(throwable.message ?: "$LIVE_SKIP_MESSAGE: $mediaId")
+                            logStream(throwable.message ?: "$LIVE_SKIP_MESSAGE: $mediaId")
                             throw PlaybackException(LIVE_SKIP_MESSAGE, throwable, PlaybackException.ERROR_CODE_REMOTE_ERROR)
                         }
-                        AudioDiag.event("스트림 해석 실패: $mediaId | ${throwable.javaClass.simpleName}: ${throwable.message?.take(200)}")
-                        com.metrolist.music.automotive.LogBuffer.log("스트림 해석 실패: $mediaId | ${throwable.message?.take(200)}")
+                        logStream("스트림 해석 실패: $mediaId | ${throwable.javaClass.simpleName}: ${throwable.message?.take(200)}")
                         when (throwable) {
                             is PlaybackException -> {
                                 throw throwable
@@ -4713,8 +4529,8 @@ class MusicService :
                     requireNotNull(playbackData) {
                         getString(R.string.error_unknown)
                     }
-                // URL 구성(pot·n·해독기·검증)을 함께 남겨 다음 차량 리포트로 재생 중 403 원인을 가린다
-                AudioDiag.event(
+                // URL 구성(pot·n·해독기·검증)을 함께 남겨 재생 중 403 원인을 가린다
+                logStream(
                     "스트림 확보: $mediaId client=${nonNullPlayback.streamClient} itag=${nonNullPlayback.format.itag} " +
                         "${nonNullPlayback.format.bitrate / 1000}kbps ${nonNullPlayback.urlInfo?.describe() ?: ""}".trimEnd(),
                 )
@@ -4733,6 +4549,7 @@ class MusicService :
                     // contentLength 없는 포맷(yt-dlp 폴백이 고른 포맷, OTF성 스트림 등)에서
                     // !! 강제 언랩으로 앱이 죽던 문제 — 이 경우 FormatEntity 저장만 생략하고
                     // 재생은 계속한다 (라우드니스 정규화만 해당 곡에서 기본값으로 동작).
+                    // 이 저장이 P.Log 음질 줄의 출처이기도 하다(currentFormat → refreshQualityExtras)
                     val formatContentLength = format.contentLength
                     if (formatContentLength != null) {
                         database.query {
@@ -5149,12 +4966,10 @@ class MusicService :
         DiscordRpcManager.destroy()
         connectivityObserver.unregister()
         abandonAudioFocus()
-        if (::navGainController.isInitialized) navGainController.release()
-        navPromptWatcher?.stop()
-        navPromptWatcher = null
-        AudioDiag.stopWatching()
         closeAudioEffectSession()
         mediaLibrarySessionCallback.release()
+        qualityFormat = null
+        refreshQualityExtras()
         mediaSession?.release()
         player.removeListener(this)
         sleepTimer?.let { player.removeListener(it) }
@@ -5674,7 +5489,6 @@ class MusicService :
 
     private fun startCrossfade() {
         if (isCrossfading) return
-        AudioDiag.setCrossfading(true)
 
         // Disable normalization on all processors during crossfade
         // (크로스페이드는 player.volume 램프로 진행되므로 게인 프로세서를 잠시 끈다)
@@ -5695,7 +5509,6 @@ class MusicService :
                 player.nextMediaItemIndex
             }
         if (targetIndex == C.INDEX_UNSET) {
-            AudioDiag.setCrossfading(false)
             return
         }
 
@@ -5724,7 +5537,6 @@ class MusicService :
             synchronized(playerVolumeProcessors) { playerVolumeProcessors.remove(secPlayer) }
             secPlayer.release()
             secondaryPlayer = null
-            AudioDiag.setCrossfading(false)
             return
         }
 
@@ -5738,10 +5550,7 @@ class MusicService :
 
     private fun performCrossfadeSwap() {
         val nextPlayer =
-            secondaryPlayer ?: run {
-                AudioDiag.setCrossfading(false)
-                return
-            }
+            secondaryPlayer ?: return
         isCrossfading = true
         val currentPlayer = player
 
@@ -5749,7 +5558,7 @@ class MusicService :
         player = nextPlayer
         _playerFlow.value = player
         secondaryPlayer = null
-        // 크로스페이드 배수는 기본×navGain 에 곱해지므로 페이드 중에도 사용자 볼륨·티맵 보정이 그대로 따라간다
+        // 크로스페이드 배수는 기본 volume 에 곱해지므로 페이드 중에도 사용자 볼륨이 그대로 따라간다.
         xfInGain = 0f
         xfOutGain = 1f
         applyPlayerVolumes()
@@ -5776,7 +5585,6 @@ class MusicService :
         nextPlayer.removeListener(secondaryPlayerListener)
         nextPlayer.addListener(this)
         sleepTimer?.let { nextPlayer.addListener(it) }
-        syncPlayingState()
 
         sleepTimer?.player = player
 
@@ -5858,7 +5666,6 @@ class MusicService :
         isCrossfading = false
         xfInGain = 1f
         xfOutGain = 0f
-        AudioDiag.setCrossfading(false)
     }
 
     private fun cleanupCrossfade(fadingPlayerSessionId: Int = C.AUDIO_SESSION_ID_UNSET) {
@@ -5874,12 +5681,9 @@ class MusicService :
         xfInGain = 1f
         xfOutGain = 0f
         applyPlayerVolumes()
-        // 새 플레이어가 끝내 소리를 내지 못했으면 사라진 플레이어 몫의 '재생 중'을 여기서 내린다
-        syncPlayingState()
         sleepTimer?.notifySongTransition()
 
         applyCachedAudioNormalizationNow()
-        AudioDiag.setCrossfading(false)
 
         if (fadingPlayerSessionId != C.AUDIO_SESSION_ID_UNSET && fadingPlayerSessionId > 0) {
             closeAudioEffectSession(sessionIdOverride = fadingPlayerSessionId, clearNormalizationCache = true)
@@ -5918,8 +5722,6 @@ class MusicService :
         const val MAX_CONSECUTIVE_ERR = 5
         const val MAX_CONSECUTIVE_LIVE_SKIPS = 30
 
-        // 덕킹 회피로 양보한 뒤 안내음 재생을 확인하기까지 기다리는 시간(내비 TTS 합성 시간 포함)
-        const val YIELD_CONFIRM_MS = 2_000L
         const val MAX_RETRY_COUNT = 10
 
         // 관련 곡(빠른 선곡용) 수집 최소 간격 — 곡당 요청 수 절감 (봇 플래그 예방)

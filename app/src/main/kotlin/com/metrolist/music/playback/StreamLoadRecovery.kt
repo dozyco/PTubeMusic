@@ -13,14 +13,10 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
-import androidx.media3.exoplayer.analytics.AnalyticsListener
-import androidx.media3.exoplayer.source.LoadEventInfo
-import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import java.io.EOFException
 import java.io.IOException
 
 /**
@@ -331,29 +327,6 @@ internal class PotRejectionEvidence(
     fun reset() = hits.clear()
 }
 
-/** 진단 이벤트가 리포트를 덮지 않게 [windowMs] 동안 [maxEvents] 건까지만 통과시킨다. */
-internal class DiagRateLimiter(
-    private val maxEvents: Int,
-    private val windowMs: Long,
-    private val clock: () -> Long,
-) {
-    private val stamps = ArrayDeque<Long>()
-    private var suppressed = 0
-
-    /** 기록해도 되면 그동안 생략한 건수를, 아니면 null 을 돌려준다. */
-    @Synchronized
-    fun tryAcquire(): Int? {
-        val now = clock()
-        while (stamps.isNotEmpty() && now - stamps.first() >= windowMs) stamps.removeFirst()
-        if (stamps.size >= maxEvents) {
-            suppressed++
-            return null
-        }
-        stamps.addLast(now)
-        return suppressed.also { suppressed = 0 }
-    }
-}
-
 internal fun httpResponseCodeOf(error: Throwable?): Int? =
     generateSequence(error) { it.cause }
         .take(8)
@@ -490,73 +463,5 @@ internal class ForbiddenRecoveringDataSource(
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource =
             ForbiddenRecoveringDataSource(upstreamFactory.createDataSource(), tracker, handler)
-    }
-}
-
-/**
- * 스트림 로드 진단. 살리지 못한 로드 오류(응답 코드, 바이트 위치, 그 URL 의 몇 번째 요청인지, 해석 후 경과,
- * 클라이언트·itag·pot)를 남기고, 완료된 로드는 곡별로 횟수·바이트만 센다. 512KB 첫 구간 끝에서 매 곡 나는
- * EOF 재연결은 정상이라 세기만 한다. 리포트를 덮지 않게 분당 건수를 제한한다.
- */
-@OptIn(UnstableApi::class)
-internal class StreamLoadDiagnostics(
-    private val tracker: StreamUrlTracker,
-    private val log: (String) -> Unit,
-) : AnalyticsListener {
-    private val limiter = DiagRateLimiter(maxEvents = 6, windowMs = 60_000L, clock = tracker::now)
-    private val completed =
-        object : LinkedHashMap<String, LongArray>(16, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, LongArray>) = size > 32
-        }
-    private var routineEofCount = 0
-
-    override fun onLoadCompleted(
-        eventTime: AnalyticsListener.EventTime,
-        loadEventInfo: LoadEventInfo,
-        mediaLoadData: MediaLoadData,
-    ) {
-        val mediaId = loadEventInfo.dataSpec.key ?: return
-        synchronized(completed) {
-            val counts = completed.getOrPut(mediaId) { LongArray(2) }
-            counts[0]++
-            counts[1] += loadEventInfo.bytesLoaded
-        }
-    }
-
-    override fun onLoadError(
-        eventTime: AnalyticsListener.EventTime,
-        loadEventInfo: LoadEventInfo,
-        mediaLoadData: MediaLoadData,
-        error: IOException,
-        wasCanceled: Boolean,
-    ) {
-        if (wasCanceled) return
-        val code = httpResponseCodeOf(error)
-        if (code == null && generateSequence(error as Throwable) { it.cause }.take(4).any { it is EOFException }) {
-            routineEofCount++
-            return
-        }
-        val skipped = limiter.tryAcquire() ?: return
-        val mediaId = loadEventInfo.dataSpec.key
-        val snapshot = tracker.find(loadEventInfo.uri.toString()) ?: mediaId?.let(tracker::latest)
-        val counts = mediaId?.let { synchronized(completed) { completed[it]?.copyOf() } }
-        val position = loadEventInfo.dataSpec.position
-        val length = loadEventInfo.dataSpec.length.takeIf { it != C.LENGTH_UNSET.toLong() }?.toString() ?: "?"
-        val what = if (code != null) "HTTP $code" else error.javaClass.simpleName
-        val line =
-            buildString {
-                append("로드 오류 $what: $mediaId pos=$position len=$length")
-                if (snapshot != null) {
-                    append(" 요청#${snapshot.requests} 해석후 ${snapshot.secondsSinceResolved(tracker.now())}s")
-                    append(" client=${snapshot.meta.clientName} itag=${snapshot.meta.itag}")
-                    append(" pot=${if (snapshot.meta.hasPot) "Y" else "N"} 변형=${snapshot.meta.variant}")
-                    append(" 받은바이트=${snapshot.bytesServed / 1024}KB")
-                }
-                if (counts != null) append(" 완료로드 ${counts[0]}회/${counts[1] / 1024}KB")
-                if (routineEofCount > 0) append(" (구간 끝 재연결 누적 $routineEofCount)")
-                if (code == null) append(" | ${error.message?.take(80)}")
-                if (skipped > 0) append(" (생략 ${skipped}건)")
-            }
-        log(line)
     }
 }

@@ -107,7 +107,7 @@ class AlbumArtContentProvider : ContentProvider() {
                 .build()
         }
 
-        private val inflight = ConcurrentHashMap<String, CompletableFuture<Produced>>()
+        private val inflight = ConcurrentHashMap<String, CompletableFuture<File>>()
         private val recentFailures = ConcurrentHashMap<String, Long>()
 
         private val worker: ExecutorService by lazy {
@@ -130,12 +130,6 @@ class AlbumArtContentProvider : ContentProvider() {
         @Volatile
         private var cacheDir: File? = null
     }
-
-    private class Produced(
-        val file: File,
-        val bytes: Int,
-        val fallbackUsed: Boolean,
-    )
 
     override fun onCreate() = true
 
@@ -160,7 +154,6 @@ class AlbumArtContentProvider : ContentProvider() {
         if (sources.isEmpty()) throw FileNotFoundException(uri.toString())
         val legacyFile = File(context.cacheDir, path.replace('/', '_').replace(':', '_'))
         if (legacyFile.isFile && legacyFile.length() > 0L) {
-            ArtDiag.onProviderOpen(ArtDiagLog.OpenKind.LEGACY_FILE, SystemClock.elapsedRealtime() - startMs)
             return ParcelFileDescriptor.open(legacyFile, ParcelFileDescriptor.MODE_READ_ONLY)
         }
         val request =
@@ -179,37 +172,33 @@ class AlbumArtContentProvider : ContentProvider() {
         val key = request.cacheKey
         val file = File(artDir(context), key)
         if (file.length() > 0L) {
-            ArtDiag.onProviderOpen(ArtDiagLog.OpenKind.HIT, SystemClock.elapsedRealtime() - startMs)
             return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
         }
 
         val blockedUntil = recentFailures[key]
         if (blockedUntil != null) {
             if (SystemClock.elapsedRealtime() < blockedUntil) {
-                ArtDiag.onProviderOpen(ArtDiagLog.OpenKind.SKIPPED_RECENT_FAILURE, SystemClock.elapsedRealtime() - startMs)
                 throw FileNotFoundException("최근 실패: ${request.sourceUrl}")
             }
             recentFailures.remove(key, blockedUntil)
         }
 
         // 같은 아트를 car.media·런처·위젯·앱 세션이 거의 동시에 연다. 다운로드는 키마다 한 번만.
-        val mine = CompletableFuture<Produced>()
+        val mine = CompletableFuture<File>()
         val shared = inflight.putIfAbsent(key, mine)
         val future = shared ?: mine
         if (shared == null) {
             // 위 확인과 putIfAbsent 사이에 앞선 작업이 끝났을 수 있다(파일 기록 또는 실패 기록 후 inflight 에서 빠짐).
             // 그 결과를 다시 확인해 같은 아트를 또 받지 않는다. 그 사이 합류한 호출자가 있을 수 있어 mine 을 먼저 끝낸 뒤 뺀다.
             if (file.length() > 0L) {
-                mine.complete(Produced(file, file.length().toInt(), fallbackUsed = false))
+                mine.complete(file)
                 inflight.remove(key, mine)
-                ArtDiag.onProviderOpen(ArtDiagLog.OpenKind.HIT, SystemClock.elapsedRealtime() - startMs)
                 return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
             }
             val failedUntil = recentFailures[key]
             if (failedUntil != null && SystemClock.elapsedRealtime() < failedUntil) {
                 mine.completeExceptionally(FileNotFoundException("최근 실패: ${request.sourceUrl}"))
                 inflight.remove(key, mine)
-                ArtDiag.onProviderOpen(ArtDiagLog.OpenKind.SKIPPED_RECENT_FAILURE, SystemClock.elapsedRealtime() - startMs)
                 throw FileNotFoundException("최근 실패: ${request.sourceUrl}")
             }
             worker.execute {
@@ -232,35 +221,35 @@ class AlbumArtContentProvider : ContentProvider() {
             } catch (e: TimeoutException) {
                 fail(request, "대기 초과", startMs)
             } catch (e: ExecutionException) {
-                fail(request, ArtDiag.errorLabel(e.cause), startMs)
+                fail(request, errorLabel(e.cause), startMs)
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
                 fail(request, "중단됨", startMs)
             }
 
-        ArtDiag.onProviderOpen(
-            kind = if (shared == null) ArtDiagLog.OpenKind.DOWNLOADED else ArtDiagLog.OpenKind.JOINED,
-            elapsedMs = SystemClock.elapsedRealtime() - startMs,
-            bytes = produced.bytes,
-            fallbackUsed = produced.fallbackUsed,
-        )
-        return ParcelFileDescriptor.open(produced.file, ParcelFileDescriptor.MODE_READ_ONLY)
+        return ParcelFileDescriptor.open(produced, ParcelFileDescriptor.MODE_READ_ONLY)
     }
 
     private fun fail(request: AlbumArtRequest, reason: String, startMs: Long): Nothing {
         val elapsed = SystemClock.elapsedRealtime() - startMs
-        ArtDiag.onProviderFailure(request.sourceUrl, request.sizePx, reason, elapsed)
         android.util.Log.w(TAG, "openFile 실패($reason, ${elapsed}ms): ${request.sourceUrl}")
         throw FileNotFoundException("앨범아트 실패($reason): ${request.sourceUrl}")
     }
+
+    private fun errorLabel(error: Throwable?): String =
+        when (error) {
+            null -> "알 수 없음"
+            is ArtHttpException -> "HTTP ${error.code}"
+            else -> error.javaClass.simpleName.ifBlank { "예외" }
+        }
 
     /**
      * 후보 URL 을 차례로 받는다. HTTP 오류일 때만 다음 후보로 넘어가고, 타임아웃이면 바로 포기한다(대기 시간 제한).
      * 429 는 같은 CDN 이 속도를 제한한 것이라 남은 후보를 더 두드리지 않는다.
      */
-    private fun produce(request: AlbumArtRequest, candidates: List<String>, target: File): Produced {
+    private fun produce(request: AlbumArtRequest, candidates: List<String>, target: File): File {
         var lastError: IOException = IOException("후보 URL 없음")
-        for ((index, url) in candidates.withIndex()) {
+        for (url in candidates) {
             val bytes =
                 try {
                     download(url)
@@ -271,7 +260,7 @@ class AlbumArtContentProvider : ContentProvider() {
                 }
             val output = squareImage(bytes, request)
             writeAtomically(target, output)
-            return Produced(target, output.size, fallbackUsed = index > 0)
+            return target
         }
         throw lastError
     }
@@ -422,3 +411,12 @@ class AlbumArtContentProvider : ContentProvider() {
 
     override fun getType(uri: Uri): String? = null
 }
+
+/**
+ * provider 다운로드가 HTTP 오류 코드로 끝났을 때. 다른 후보 URL 로 바꿔 시도할 근거가 된다(429 제외).
+ * 실패 기억 시간: 400/403/404/410 은 영구 오류(5분), 429 는 1분, 5xx 는 일시 오류(20초) — AlbumArtRequest.negativeTtlMs.
+ */
+class ArtHttpException(
+    val code: Int,
+    url: String,
+) : IOException("HTTP $code for $url")

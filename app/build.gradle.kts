@@ -33,6 +33,21 @@ val workflowDebugKeystoreFile = debugKeystorePathOverride?.let(::file)
 // 사용법: gradlew :app:assembleGmsDebug -Parm64Only=true
 val arm64Only = (findProperty("arm64Only") as? String) == "true"
 
+// 공개 릴리즈 번호. 릴리즈 빌드에 -PptubeRelease=0.172 처럼 넣으면 앱 안 업데이트가 GitHub 릴리즈 태그(v0.172)와
+// 비교한다(update/ReleaseVersion 과 같은 형식만 허용). 개발 빌드는 빈 값이라 공개 릴리즈가 있으면 업데이트 대상으로 본다.
+// 차량 배포용(-Parm64Only=true) 빌드는 번호를 빠뜨리면 자기 자신을 계속 새 버전으로 안내하므로 반드시 넣는다
+// (시험판은 -PptubeRelease=dev).
+val ptubeRelease =
+    (findProperty("ptubeRelease") as? String)?.trim().orEmpty().let { value ->
+        if (value == "dev") return@let ""
+        // 윈도우 콘솔에서 한글이 깨져 보여 오류 문구는 영어로 둔다
+        require(value.isEmpty() || Regex("""\d+(\.\d+)?""").matches(value)) { "ptubeRelease must look like 0.172, got: $value" }
+        require(value.isNotEmpty() || !arm64Only) {
+            "Car builds (-Parm64Only=true) need a release number: \"-PptubeRelease=0.172\" (test builds: \"-PptubeRelease=dev\")"
+        }
+        value
+    }
+
 plugins {
     id("com.android.application")
     alias(libs.plugins.hilt)
@@ -100,8 +115,6 @@ abstract class GenerateProtoTask : DefaultTask() {
 android {
     namespace = "com.metrolist.music"
     compileSdk = 37
-    // 오디오 진단의 기어·주행 상태 조회용 (차량에만 있는 선택 라이브러리, 매니페스트 required=false)
-    useLibrary("android.car")
 
     defaultConfig {
         applicationId = applicationIdOverride ?: baseApplicationId
@@ -125,16 +138,11 @@ android {
         val lastFmKey = localProperties.getProperty("LASTFM_API_KEY") ?: System.getenv("LASTFM_API_KEY") ?: ""
         val lastFmSecret = localProperties.getProperty("LASTFM_SECRET") ?: System.getenv("LASTFM_SECRET") ?: ""
 
-        // 진단 리포트 업로드: ntfy 토픽 주소 + 서버 공개키(X.509 DER base64). 리포트는 이 키로 암호화되어
-        // 개인키를 가진 서버만 읽을 수 있다. local.properties 에만 두며, 비어 있으면 업로드 버튼이 숨겨진다.
-        val reportUrl = localProperties.getProperty("PTUBE_REPORT_URL") ?: ""
-        val reportKey = localProperties.getProperty("PTUBE_REPORT_KEY") ?: ""
-        buildConfigField("String", "PTUBE_REPORT_URL", "\"$reportUrl\"")
-        buildConfigField("String", "PTUBE_REPORT_KEY", "\"$reportKey\"")
         buildConfigField("String", "LASTFM_API_KEY", "\"$lastFmKey\"")
         buildConfigField("String", "LASTFM_SECRET", "\"$lastFmSecret\"")
         buildConfigField("String", "ARCHITECTURE", if (arm64Only) "\"arm64-v8a\"" else "\"universal\"")
         buildConfigField("Long", "DISCORD_APP_ID", "1447278780795064401L")
+        buildConfigField("String", "PTUBE_RELEASE", "\"$ptubeRelease\"")
     }
 
     flavorDimensions += listOf("variant")
