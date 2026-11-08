@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd" xmlns="http://maven.apache.org/POM/4.0.0"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <!-- do_not_remove: published-with-gradle-metadata -->
+<modelVersion>4.0.0</modelVersion>
+  <groupId>com.github.MetrolistGroup.MetrolistExtractor</groupId>
+  <artifactId>timeago-parser</artifactId>
+  <version>3cd3341</version>
+  <name>MetrolistGroup/MetrolistExtractor</name>
+  <description>The Extractor of NewPipeWithMoreService</description>
+  <url>https://github.com/MetrolistGroup/MetrolistExtractor</url>
+  <inceptionYear>2025</inceptionYear>
+  <licenses>
+    <license>
+      <name>GNU General Public License v3.0</name>
+      <url>https://api.github.com/licenses/gpl-3.0</url>
+      <distribution>repo</distribution>
+    </license>
+  </licenses>
+  <developers>
+    <developer>
+      <id>MetrolistGroup</id>
+      <name>Metrolist</name>
+      <email></email>
+    </developer>
+  </developers>
+  <scm>
+    <connection>scm:git://github.com/MetrolistGroup/MetrolistExtractor.git</connection>
+    <developerConnection>scm:git://github.com/MetrolistGroup/MetrolistExtractor.git</developerConnection>
+    <url>git://github.com/MetrolistGroup/MetrolistExtractor.git</url>
+  </scm>
+  <dependencies>
+    <dependency>
+      <groupId>com.github.TeamNewPipe</groupId>
+      <artifactId>nanojson</artifactId>
+      <version>1d9e1aea9049fc9f85e68b43ba39fe7be1c1f751</version>
+      <scope>runtime</scope>
+    </dependency>
+    <dependency>
+      <groupId>com.github.spotbugs</groupId>
+      <artifactId>spotbugs-annotations</artifactId>
+      <version>4.8.3</version>
+      <scope>runtime</scope>
+    </dependency>
+  </dependencies>
+</project>

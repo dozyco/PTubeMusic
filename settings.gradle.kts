@@ -12,6 +12,15 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
 
     repositories {
+        // MetrolistExtractor 의 GitHub 저장소가 삭제됐다(2026-11). JitPack 사본이 사라져도 빌드되도록
+        // 받아 둔 파일(vendor-maven)에서만 가져온다.
+        exclusiveContent {
+            forRepository { maven { setUrl(rootDir.resolve("vendor-maven")) } }
+            filter {
+                includeGroup("com.github.MetrolistGroup")
+                includeGroup("com.github.MetrolistGroup.MetrolistExtractor")
+            }
+        }
         google()
         mavenCentral()
         maven { setUrl("https://jitpack.io") }

@@ -1,0 +1,156 @@
+{
+  "formatVersion" : "1.1",
+  "component" : {
+    "group" : "com.github.MetrolistGroup",
+    "module" : "MetrolistExtractor",
+    "version" : "3cd3341",
+    "attributes" : {
+      "org.gradle.status" : "release"
+    }
+  },
+  "createdBy" : {
+    "gradle" : {
+      "version" : "9.5.1"
+    }
+  },
+  "variants" : [ {
+    "name" : "apiElements",
+    "attributes" : {
+      "org.gradle.category" : "library",
+      "org.gradle.dependency.bundling" : "external",
+      "org.gradle.jvm.version" : "25",
+      "org.gradle.libraryelements" : "jar",
+      "org.gradle.usage" : "java-api"
+    },
+    "dependencies" : [ {
+      "group" : "com.squareup.wire",
+      "module" : "wire-runtime",
+      "version" : {
+        "requires" : "6.4.0"
+      }
+    } ],
+    "files" : [ {
+      "name" : "extractor-3cd3341.jar",
+      "url" : "extractor-3cd3341.jar",
+      "size" : 1093196,
+      "sha512" : "c9af161554b39dc724586152a3adb9b82089d38d45658e549c87df3144b72e5759fabed96d7568270bae5ac8ba80ddaad3dec01b0151a695c356a3e7443a879e",
+      "sha256" : "cc978aa19e5a37bba96ca8401cf58ad409a1f20a4c1ba00ae1b75a8414caf56d",
+      "sha1" : "b26a2c62fbfdec7bad17521bf33b0175ebd6cc86",
+      "md5" : "263261d8291f3823d6d16fd5d73c4589"
+    } ]
+  }, {
+    "name" : "runtimeElements",
+    "attributes" : {
+      "org.gradle.category" : "library",
+      "org.gradle.dependency.bundling" : "external",
+      "org.gradle.jvm.version" : "25",
+      "org.gradle.libraryelements" : "jar",
+      "org.gradle.usage" : "java-runtime"
+    },
+    "dependencies" : [ {
+      "group" : "com.github.MetrolistGroup.MetrolistExtractor",
+      "module" : "timeago-parser",
+      "version" : {
+        "requires" : "3cd3341"
+      }
+    }, {
+      "group" : "com.github.TeamNewPipe",
+      "module" : "nanojson",
+      "version" : {
+        "requires" : "1d9e1aea9049fc9f85e68b43ba39fe7be1c1f751"
+      }
+    }, {
+      "group" : "org.jsoup",
+      "module" : "jsoup",
+      "version" : {
+        "requires" : "1.15.3"
+      }
+    }, {
+      "group" : "org.java-websocket",
+      "module" : "Java-WebSocket",
+      "version" : {
+        "requires" : "1.4.1"
+      }
+    }, {
+      "group" : "com.github.spotbugs",
+      "module" : "spotbugs-annotations",
+      "version" : {
+        "requires" : "4.8.3"
+      }
+    }, {
+      "group" : "org.nibor.autolink",
+      "module" : "autolink",
+      "version" : {
+        "requires" : "0.10.0"
+      }
+    }, {
+      "group" : "com.google.protobuf",
+      "module" : "protobuf-java",
+      "version" : {
+        "requires" : "3.11.0"
+      }
+    }, {
+      "group" : "com.squareup.okhttp3",
+      "module" : "okhttp",
+      "version" : {
+        "requires" : "4.10.0"
+      }
+    }, {
+      "group" : "org.brotli",
+      "module" : "dec",
+      "version" : {
+        "requires" : "0.1.1"
+      }
+    }, {
+      "group" : "org.apache.commons",
+      "module" : "commons-lang3",
+      "version" : {
+        "requires" : "3.8.1"
+      }
+    }, {
+      "group" : "commons-codec",
+      "module" : "commons-codec",
+      "version" : {
+        "requires" : "1.16.0"
+      }
+    }, {
+      "group" : "org.mozilla",
+      "module" : "rhino",
+      "version" : {
+        "requires" : "1.7.13"
+      }
+    }, {
+      "group" : "com.squareup.wire",
+      "module" : "wire-runtime",
+      "version" : {
+        "requires" : "6.4.0"
+      }
+    } ],
+    "files" : [ {
+      "name" : "extractor-3cd3341.jar",
+      "url" : "extractor-3cd3341.jar",
+      "size" : 1093196,
+      "sha512" : "c9af161554b39dc724586152a3adb9b82089d38d45658e549c87df3144b72e5759fabed96d7568270bae5ac8ba80ddaad3dec01b0151a695c356a3e7443a879e",
+      "sha256" : "cc978aa19e5a37bba96ca8401cf58ad409a1f20a4c1ba00ae1b75a8414caf56d",
+      "sha1" : "b26a2c62fbfdec7bad17521bf33b0175ebd6cc86",
+      "md5" : "263261d8291f3823d6d16fd5d73c4589"
+    } ]
+  }, {
+    "name" : "sourcesElements",
+    "attributes" : {
+      "org.gradle.category" : "documentation",
+      "org.gradle.dependency.bundling" : "external",
+      "org.gradle.docstype" : "sources",
+      "org.gradle.usage" : "java-runtime"
+    },
+    "files" : [ {
+      "name" : "extractor-3cd3341.jar",
+      "url" : "extractor-3cd3341.jar",
+      "size" : 593273,
+      "sha512" : "9037cf944ae81cf3c2ca0beceaf12a97f2813a013195b7440485d53dc40c55a09290a6360d03029e5eadcb103412b251331233e71c55da7f019cb428cfe06254",
+      "sha256" : "3e759c91a0c498cdc08e74ff46d520128dad7699864f60ea2e3c3ff22609ebfa",
+      "sha1" : "d721aaa1f3ca4a2fbd344a8c60a6f331f88001e9",
+      "md5" : "04650339df98457254f6c728a10bf43d"
+    } ]
+  } ]
+}
