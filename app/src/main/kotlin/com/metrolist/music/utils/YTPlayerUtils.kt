@@ -8,7 +8,9 @@ package com.metrolist.music.utils
 import android.net.ConnectivityManager
 import androidx.media3.common.PlaybackException
 import com.metrolist.innertube.NewPipeExtractor
+import com.metrolist.innertube.PipePipeApiGuard
 import com.metrolist.innertube.YouTube
+import com.metrolist.music.BuildConfig
 import com.metrolist.innertube.models.YouTubeClient
 import com.metrolist.innertube.models.YouTubeClient.Companion.WEB_REMIX
 import com.metrolist.innertube.models.response.PlayerResponse
@@ -45,6 +47,15 @@ object YTPlayerUtils {
         .build()
 
     private val poTokenGenerator = PoTokenGenerator()
+
+    init {
+        // 에뮬 시험: adb shell setprop debug.ptube.pipepipe_fault hang|error|off,
+        // debug.ptube.pipepipe_skip_ms 60000 (건너뛰는 시간을 줄여 30분 뒤 확인 과정을 본다)
+        if (BuildConfig.DEBUG) {
+            PipePipeApiGuard.debugFault = { DebugProps.get("debug.ptube.pipepipe_fault") }
+            PipePipeApiGuard.debugSkipMs = { DebugProps.get("debug.ptube.pipepipe_skip_ms")?.toLongOrNull() }
+        }
+    }
 
     private const val WEB_REMIX_FAILURE_TTL_MS = 5 * 60 * 1000L
 
@@ -1061,7 +1072,15 @@ object YTPlayerUtils {
         val cipherSts = cipher?.sts
         return result.fold(
             onSuccess = { timestamp ->
-                val plan = StsPlan(cipherSts = cipherSts, newPipeSts = timestamp, cipherPlayerHash = cipher?.playerHash)
+                // 해독 서버 시험 중(PipePipeApiGuard)엔 두 해독기 세대가 같을 때만 NewPipe STS 를 낸다. 다르면 서버 해독이
+                // 또 실패했을 때 cipher 로 넘어가지 못하고 yt-dlp 로 떨어지므로, 시험은 세대가 같은 곡에서 한다.
+                val trialMismatch = PipePipeApiGuard.isOnTrial() && cipherSts != null && timestamp != cipherSts
+                val plan =
+                    StsPlan(
+                        cipherSts = cipherSts,
+                        newPipeSts = timestamp.takeUnless { trialMismatch },
+                        cipherPlayerHash = cipher?.playerHash,
+                    )
                 Timber.tag(logTag).d("Signature timestamp resolved: cipher=$cipherSts newpipe=$timestamp -> using ${plan.chosen} (${plan.label})")
                 SignatureTimestampResult(plan.chosen, isAgeRestricted = false, plan = plan)
             },

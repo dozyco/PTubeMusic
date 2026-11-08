@@ -17,6 +17,7 @@ import org.schabi.newpipe.extractor.services.youtube.YoutubeJavaScriptPlayerMana
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import java.io.IOException
 import java.net.Proxy
+import java.util.concurrent.Executors
 
 private class NewPipeDownloaderImpl(
     proxy: Proxy?,
@@ -51,6 +52,8 @@ private class NewPipeDownloaderImpl(
                 } ?: response.request
             }.build()
 
+    private val pipePipeApi = PipePipeApiClient(client)
+
     @Throws(IOException::class, ReCaptchaException::class)
     override fun execute(request: Request): Response {
         val httpMethod = request.httpMethod()
@@ -76,7 +79,13 @@ private class NewPipeDownloaderImpl(
             }
         }
 
-        val response = client.newCall(requestBuilder.build()).execute()
+        val okRequest = requestBuilder.build()
+        val response =
+            if (PipePipeApiGuard.isPipePipeApi(okRequest.url.host)) {
+                pipePipeApi.execute(okRequest)
+            } else {
+                client.newCall(okRequest).execute()
+            }
 
         if (response.code == 429) {
             response.close()
@@ -171,7 +180,29 @@ object NewPipeExtractor {
     }
 
     fun getSignatureTimestamp(videoId: String): Result<Int> = runCatching {
+        // 해독 서버를 믿지 못하는 동안엔 캐시된 STS 도 내지 않는다. NewPipe STS 를 보내면 서명을 이 해독기로만 풀 수 있어
+        // 자체 cipher 로 넘어가지 못한다(StsPlan) — 실패로 돌려 cipher STS·cipher 해독을 쓰게 한다. 서버가 돌아왔는지는
+        // 곡과 상관없이 뒤에서 확인한다(곡으로 시험하면 그 곡이 기다리거나 yt-dlp 로 떨어진다).
+        if (PipePipeApiGuard.isDistrusted()) {
+            if (PipePipeApiGuard.claimProbe()) probeDecoderServer()
+            throw IOException("PipePipe decoder distrusted after repeated failures")
+        }
         YoutubeJavaScriptPlayerManager.getSignatureTimestamp(videoId)
+    }
+
+    private val probeExecutor =
+        Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "pipepipe-probe").apply { isDaemon = true } }
+
+    /** latest-player 를 한 번 물어 서버가 돌아왔는지 본다(유튜브 요청 아님). 돌아왔으면 묵은 STS 캐시를 비워 새로 받게 한다. */
+    private fun probeDecoderServer() {
+        probeExecutor.execute {
+            try {
+                val recovered = runCatching { NewPipe.getDownloader().get(PipePipeApiGuard.PROBE_URL).responseCode() in 200..299 }
+                if (recovered.getOrDefault(false)) YoutubeJavaScriptPlayerManager.clearAllCaches()
+            } finally {
+                PipePipeApiGuard.endProbe()
+            }
+        }
     }
 
     /**

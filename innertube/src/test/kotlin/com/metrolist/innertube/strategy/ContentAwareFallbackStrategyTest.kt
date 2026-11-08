@@ -18,6 +18,8 @@ class ContentAwareFallbackStrategyTest {
         assertFalse(clients.contains(YouTubeClient.IPADOS))
         assertFalse(clients.contains(YouTubeClient.MOBILE))
         assertFalse(clients.contains(YouTubeClient.ANDROID_CREATOR))
+        assertFalse(clients.contains(YouTubeClient.TVHTML5))
+        assertTrue(clients.contains(YouTubeClient.TVHTML5_SIMPLY))
     }
 
     @Test

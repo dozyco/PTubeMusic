@@ -61,11 +61,11 @@ fun StreamSourcesSettings(
     val (androidVR, onAndroidVRChange) = rememberPreference(StreamSourceAndroidVRKey, defaultValue = true)
     val (webCreator, onWebCreatorChange) = rememberPreference(StreamSourceWebCreatorKey, defaultValue = true)
 
-    // Default resolution order. Content-specific playback can prioritize authenticated clients.
+    // Order for regular songs: YTPlayerUtils puts WEB_REMIX first, then ContentAwareFallbackStrategy.defaultClients.
+    // The TV slot is TVHTML5_SIMPLY, which the TVHTML5 switch also controls. Age-restricted/uploaded songs use other orders.
     val streamOrder = listOf(
-        stringResource(R.string.stream_source_visionos) to visionOS,
-        stringResource(R.string.stream_source_android_vr) to androidVR,
         stringResource(R.string.stream_source_web_remix) to webRemix,
+        stringResource(R.string.stream_source_visionos) to visionOS,
         stringResource(R.string.stream_source_tvhtml5) to tvhtml5,
     ).filter { it.second }.map { it.first }
 
