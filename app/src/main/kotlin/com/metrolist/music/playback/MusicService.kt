@@ -3665,6 +3665,8 @@ class MusicService :
             // rate-limited refresh correct the table for later resolutions. WEB_REMIX exclusions are
             // NOT cleared here: that re-resolved the just-rejected song on WEB_REMIX seconds later,
             // which 403'd again and wasted a retry plus ~6 s (car report 06:58).
+            // EJS 가 만든 URL 이었다면 그 player 는 잠시 자체 cipher 로 푼다
+            com.metrolist.music.utils.ejs.EjsDecoder.onStreamRejected()
             scope.launch {
                 if (CipherDeobfuscator.onStreamRejected()) {
                     Timber.tag(TAG).d("Player config changed after stream rejection")

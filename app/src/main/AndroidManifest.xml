@@ -39,8 +39,12 @@
             <category android:name="android.intent.category.APP_FILES" />
         </intent>
     </queries>
+    <!-- 설치 없는 업데이트(boot/PatchBoot): 프로세스가 뜰 때 받아 둔 패치의 코드를 올린다.
+         P4.3.0(Android 15) 뒤에는 이 매니페스트가 바뀌지 않는다 — 구성요소·권한을 더하는 패치는 받을 수 없다. -->
     <application
         android:name=".App"
+        android:appComponentFactory="com.metrolist.music.boot.PatchFactory"
+        tools:replace="android:appComponentFactory"
         android:allowBackup="true"
         android:appCategory="audio"
         android:dataExtractionRules="@xml/data_extraction_rules"
@@ -409,6 +413,21 @@
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
             </intent-filter>
         </service>
+
+        <!-- 예비 구성요소: 매니페스트를 바꿀 수 없게 된 뒤의 패치가 새 화면·작업·수신기가 필요할 때 내용을 채워 쓴다(spare/Spares.kt). -->
+        <activity
+            android:name=".spare.SpareActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Metrolist" />
+
+        <service
+            android:name=".spare.SpareService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <receiver
+            android:name=".spare.SpareReceiver"
+            android:exported="false" />
 
     </application>
 

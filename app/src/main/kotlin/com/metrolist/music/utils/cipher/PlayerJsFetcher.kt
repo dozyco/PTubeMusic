@@ -18,6 +18,7 @@ object PlayerJsFetcher {
     private const val TAG = "Metrolist_CipherFetcher"
     private const val IFRAME_API_URL = "https://www.youtube.com/iframe_api"
     private const val PLAYER_JS_URL_TEMPLATE = "https://www.youtube.com/s/player/%s/player_ias.vflset/en_GB/base.js"
+    private const val TV_PLAYER_JS_URL_TEMPLATE = "https://www.youtube.com/s/player/%s/tv-player-ias.vflset/tv-player-ias.js"
     private const val CACHE_TTL_MS = 6 * 60 * 60 * 1000L // 6 hours
 
     private val httpClient = OkHttpClient.Builder()
@@ -77,7 +78,7 @@ object PlayerJsFetcher {
 
             // Download player JS
             Timber.tag(TAG).d("Downloading player JS for hash: $hash...")
-            val playerJs = downloadPlayerJs(hash)
+            val playerJs = downloadPlayerJs(PLAYER_JS_URL_TEMPLATE.format(hash))
             if (playerJs == null) {
                 Timber.tag(TAG).e("Failed to download player JS for hash=$hash")
                 return@withContext null
@@ -94,6 +95,31 @@ object PlayerJsFetcher {
             Pair(playerJs, hash)
         } catch (e: Exception) {
             Timber.tag(TAG).e(e, "getPlayerJs exception: ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * The TV variant of the current player (same hash), for EJS. Since 2026-11 EJS can no longer
+     * solve the main variant (yt-dlp#18123), and yt-dlp switched its default to `tv`. The hash
+     * comes from the main path so it always matches the STS the requests carry.
+     */
+    suspend fun getTvPlayerJs(): Pair<String, String>? = withContext(Dispatchers.IO) {
+        val hash = getPlayerJs(forceRefresh = false)?.second ?: return@withContext null
+        try {
+            val file = File(getCacheDir(), "player_tv_$hash.js")
+            if (file.exists()) {
+                val cached = file.readText()
+                if (cached.isNotEmpty()) return@withContext Pair(cached, hash)
+            }
+            val playerJs = downloadPlayerJs(TV_PLAYER_JS_URL_TEMPLATE.format(hash)) ?: return@withContext null
+            synchronized(cacheWriteLock) {
+                getCacheDir().listFiles()?.filter { it.name.startsWith("player_tv_") }?.forEach { it.delete() }
+                PlayerConfigStore.writeAtomic(file, playerJs)
+            }
+            Pair(playerJs, hash)
+        } catch (e: Exception) {
+            Timber.tag(TAG).e(e, "getTvPlayerJs exception: ${e.message}")
             null
         }
     }
@@ -241,8 +267,7 @@ object PlayerJsFetcher {
         return hash
     }
 
-    private fun downloadPlayerJs(hash: String): String? {
-        val url = PLAYER_JS_URL_TEMPLATE.format(hash)
+    private fun downloadPlayerJs(url: String): String? {
         Timber.tag(TAG).d("Downloading player.js from: $url")
 
         val request = Request.Builder()

@@ -42,6 +42,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.metrolist.music.R
+import com.metrolist.music.boot.PatchBoot
 import com.metrolist.music.utils.Updater
 import kotlinx.coroutines.delay
 import java.util.Locale
@@ -75,12 +76,20 @@ fun AppUpdateCard(modifier: Modifier = Modifier) {
                 Column {
                     Text("앱 업데이트", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
                     Spacer(modifier = Modifier.height(4.dp))
+                    val patched = AppUpdater.runningPatch().isNotEmpty()
                     Text(
-                        "지금 버전: ${ReleaseVersion.label(Updater.currentRelease)}",
+                        "지금 버전: ${ReleaseVersion.label(Updater.currentRelease)}" +
+                            if (patched) " (앱 안 업데이트 · 설치본 ${ReleaseVersion.label(PatchBoot.baseRelease())})" else "",
                         fontSize = 14.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+            }
+
+            val notes = remember(state.phase) { AppUpdater.patchNotes(context) }
+            if (notes.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                notes.forEach { Text("· $it", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             }
 
             Spacer(modifier = Modifier.height(16.dp))
@@ -107,23 +116,41 @@ fun AppUpdateCard(modifier: Modifier = Modifier) {
                         Text(it, fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Spacer(modifier = Modifier.height(8.dp))
+                    if (state.patchRejected) {
+                        Text(
+                            "이 버전은 전에 앱 안에서 적용했다가 시작이 잘 안 돼 이전 버전으로 되돌렸어요.",
+                            fontSize = 14.sp,
+                            color = Color(0xFFC62828),
+                        )
+                    }
                     Text(
-                        if (canInstallDirectly) {
-                            "받은 뒤 바로 설치해요."
-                        } else {
-                            "받은 뒤 차의 다운로드 폴더에 저장해요. 파일 관리자에서 눌러 설치하면 돼요(USB 필요 없음)."
+                        when (state.mode) {
+                            AppUpdater.Mode.PATCH -> "받아서 앱 안에서 적용해요(설치 필요 없음). 다음에 앱이 시작될 때 바뀌어요."
+                            AppUpdater.Mode.UNSUPPORTED -> "이 버전은 앱을 새로 설치해야 해서 이 차에서는 받을 수 없어요."
+                            else ->
+                                if (canInstallDirectly) {
+                                    "받은 뒤 바로 설치해요."
+                                } else {
+                                    "받은 뒤 차의 다운로드 폴더에 저장해요. 파일 관리자에서 눌러 설치하면 돼요(USB 필요 없음)."
+                                }
                         },
                         fontSize = 14.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    Text(
-                        "정차 중에 진행해 주세요. 설치하면 음악이 잠시 멈추고 앱이 다시 시작돼요.",
-                        fontSize = 14.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    if (state.mode != AppUpdater.Mode.PATCH && state.mode != AppUpdater.Mode.UNSUPPORTED) {
+                        Text(
+                            "정차 중에 진행해 주세요. 설치하면 음악이 잠시 멈추고 앱이 다시 시작돼요.",
+                            fontSize = 14.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     Spacer(modifier = Modifier.height(12.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Button(onClick = { AppUpdater.startUpdate(context) }) { Text("내려받기", fontSize = 15.sp) }
+                        if (state.mode != AppUpdater.Mode.UNSUPPORTED) {
+                            Button(onClick = { AppUpdater.startUpdate(context) }) {
+                                Text(if (state.patchRejected) "다시 시도" else "내려받기", fontSize = 15.sp)
+                            }
+                        }
                         if (release?.description?.isNotBlank() == true) {
                             TextButton(onClick = { showNotes = !showNotes }) { Text(if (showNotes) "변경 내용 닫기" else "변경 내용 보기", fontSize = 15.sp) }
                         }
@@ -198,6 +225,25 @@ fun AppUpdateCard(modifier: Modifier = Modifier) {
                     }
                 }
 
+                AppUpdater.Phase.STAGED -> {
+                    // release 가 없으면 [기본 설치본으로 되돌리기] 뒤의 적용 대기다
+                    Text(
+                        if (release != null) "✓ $tag 를 받아 뒀어요" else "기본 설치본으로 돌아가요",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFF2E7D32),
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        (state.message ?: "다음에 앱이 시작될 때(시동을 다시 켤 때) 적용돼요.") +
+                            " 지금 바꾸려면 다시 시작을 눌러요 — 음악이 잠시 멈춰요.",
+                        fontSize = 15.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(onClick = { AppUpdater.restartToApply(context) }) { Text("지금 다시 시작", fontSize = 15.sp) }
+                }
+
                 AppUpdater.Phase.FAILED -> {
                     Text(state.message ?: "업데이트하지 못했어요.", fontSize = 15.sp, color = Color(0xFFC62828))
                     Spacer(modifier = Modifier.height(12.dp))
@@ -206,6 +252,29 @@ fun AppUpdateCard(modifier: Modifier = Modifier) {
                             if (state.release != null && state.asset != null) AppUpdater.startUpdate(context) else AppUpdater.check(context)
                         },
                     ) { Text("다시 시도", fontSize = 15.sp) }
+                }
+            }
+
+            // 앱 안 업데이트로 받은 판이 다음 시작에도 올라갈 예정이면 설치본으로 돌아갈 길을 둔다 (돌고 있는 패치는 대기 판과 같다)
+            val hasPatch = remember(state) { PatchBoot.pendingRelease(context).isNotEmpty() }
+            if (hasPatch && state.phase != AppUpdater.Phase.DOWNLOADING && state.phase != AppUpdater.Phase.VERIFYING) {
+                var confirm by remember { mutableStateOf(false) }
+                Spacer(modifier = Modifier.height(12.dp))
+                if (!confirm) {
+                    TextButton(onClick = { confirm = true }) { Text("기본 설치본으로 되돌리기", fontSize = 14.sp) }
+                } else {
+                    Text(
+                        "다음에 앱이 시작될 때 설치본 ${ReleaseVersion.label(PatchBoot.baseRelease())} 로 돌아가요. 되돌릴까요?",
+                        fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        TextButton(onClick = {
+                            AppUpdater.revertToBase(context)
+                            confirm = false
+                        }) { Text("되돌리기", fontSize = 14.sp) }
+                        TextButton(onClick = { confirm = false }) { Text("취소", fontSize = 14.sp) }
+                    }
                 }
             }
         }

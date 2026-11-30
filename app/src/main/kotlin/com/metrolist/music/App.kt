@@ -5,7 +5,6 @@
 
 package com.metrolist.music
 
-import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
@@ -32,6 +31,7 @@ import com.metrolist.innertube.models.YouTubeLocale
 import com.metrolist.kugou.KuGou
 import com.metrolist.lastfm.LastFM
 import com.metrolist.music.BuildConfig
+import com.metrolist.music.boot.PatchApp
 import com.metrolist.music.constants.*
 import com.metrolist.music.di.ApplicationScope
 import com.metrolist.music.extensions.toEnum
@@ -39,6 +39,7 @@ import com.metrolist.music.extensions.toInetSocketAddress
 import com.metrolist.music.utils.CrashHandler
 import com.metrolist.music.utils.YTPlayerUtils
 import com.metrolist.music.utils.cipher.CipherDeobfuscator
+import com.metrolist.music.utils.ejs.EjsDecoder
 import com.yausername.youtubedl_android.YoutubeDL
 import com.metrolist.music.utils.dataStore
 import com.metrolist.music.utils.safeDataStoreEdit
@@ -64,19 +65,19 @@ import java.util.Locale
 import javax.inject.Inject
 import com.metrolist.music.utils.YtdlpDroidExtractor
 
+// PatchApp: 받아 둔 패치의 리소스를 가장 먼저 붙인다(boot/PatchBoot) — 바탕 클래스를 바꾸지 말 것
 @HiltAndroidApp
 class App :
-    Application(),
+    PatchApp(),
     SingletonImageLoader.Factory {
     @Inject
     @ApplicationScope
     lateinit var applicationScope: CoroutineScope
 
     override fun onCreate() {
-        super.onCreate()
-
-        // Install crash handler first
+        // 예외 처리기를 Hilt 주입(super.onCreate)보다 먼저 — 주입 중 오류도 오류 화면과 패치 안전장치(CrashHandler)로 간다
         CrashHandler.install(this)
+        super.onCreate()
 
         // preferencesDataStore uses filesDir/datastore; proactive mkdir reduces failures on odd ROM states
         try {
@@ -94,6 +95,8 @@ class App :
 
         // Initialize cipher deobfuscator for WEB_REMIX streaming
         CipherDeobfuscator.initialize(this)
+        // 1순위 해독기(yt-dlp EJS). 하루 한 번 해법 스크립트 갱신도 확인한다.
+        EjsDecoder.initialize(this)
 
         // 이미 설치된 릴리즈의 업데이트 파일(앱 전용 사본·다운로드 폴더 저장본)을 지운다
         com.metrolist.music.update.AppUpdater.cleanup(this)
@@ -113,12 +116,13 @@ class App :
             // bypass a configured proxy for the whole session. Warm-up is launched only after this.
             initializeSettings()
 
-            // Warm the cipher WebView off the first-play critical path. It needs no session, so kick it
-            // as soon as settings settle (don't gate it behind visitorData — that's the bigger cold
-            // cost). Best-effort; on failure the WebView is created lazily on first play.
+            // Warm the decoder off the first-play critical path. It needs no session, so kick it as soon
+            // as settings settle (don't gate it behind visitorData — that's the bigger cold cost).
+            // EJS is the primary decoder; the cipher WebView is only warmed when EJS could not be.
             launch(Dispatchers.IO) {
                 delay(1500)
-                runCatching { CipherDeobfuscator.prewarm() }
+                val ejsReady = runCatching { EjsDecoder.prewarm() }.getOrDefault(false)
+                if (!ejsReady) runCatching { CipherDeobfuscator.prewarm() }
             }
 
             // Warm the PoToken/BotGuard generator (the ~2-5s cold cost) once a session (visitorData) is
@@ -157,6 +161,8 @@ class App :
                 Timber.tag("YtdlpInit").e(e, "yt-dlp 초기화 실패")
             }
         }
+
+        CrashHandler.markAppStarted()
     }
 
     /** 없앤 기능(오디오 진단 기록, 서라운드 인식 실험, 티맵 보정)이 예전 빌드에서 남긴 파일·설정을 지운다. */

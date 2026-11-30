@@ -24,6 +24,7 @@ import com.metrolist.music.utils.YTPlayerUtils.validateStatus
 import com.metrolist.music.utils.cipher.CipherDeobfuscator
 import com.metrolist.music.utils.cipher.FunctionNameExtractor
 import com.metrolist.music.utils.cipher.PlayerJsFetcher
+import com.metrolist.music.utils.ejs.EjsDecoder
 import com.metrolist.music.utils.potoken.PoTokenGenerator
 import com.metrolist.music.utils.potoken.PoTokenResult
 import kotlinx.coroutines.CoroutineScope
@@ -35,6 +36,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import timber.log.Timber
 
@@ -1049,66 +1051,46 @@ object YTPlayerUtils {
         Timber.tag(logTag).d("Getting signature timestamp for videoId: $videoId")
 
         // 보내는 STS 는 실제로 서명을 푸는 해독기의 것이어야 한다(세대가 다르면 서명이 틀려 CDN 이 403).
-        // NewPipe 가 1순위 해독기이므로 NewPipe STS 를 보내고, 자체 cipher 는 같은 세대일 때만 서명 폴백으로 쓴다
-        // (StsPlan). NewPipe STS 가 없으면 cipher STS 를 보내고 cipher 로만 푼다.
-        // 두 STS 조회는 서로 독립 — 병렬로 실행해 로딩을 줄인다.
-        val (cipher, result) = coroutineScope {
-            val cipherDeferred = async(Dispatchers.IO) {
-                try {
-                    CipherDeobfuscator.signatureTimestamp()
-                        ?.also { Timber.tag(logTag).d("Signature timestamp from cipher player: ${it.sts} (player ${it.playerHash})") }
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e // cooperative cancellation: don't swallow, let the playback coroutine unwind
-                } catch (e: Exception) {
-                    Timber.tag(logTag).e(e, "Cipher player STS fetch failed")
-                    null
-                }
+        // 로컬 해독기(EJS → 자체 cipher)가 같은 player.js 를 쓰므로 그 player 의 STS 를 보낸다(StsPlan). PipePipe 원격
+        // STS 는 3순위 원격 해독을 같은 세대에서만 쓰려고 함께 묻되, 로컬 STS 가 있으면 잠깐만 기다린다 — 콜드 때 원격
+        // 응답(최대 3초)이 곡 준비를 붙잡지 않게 구조적 동시성 밖에서 돌린다.
+        val remoteDeferred = remoteStsScope.async { NewPipeExtractor.getSignatureTimestamp(videoId) }
+        val local =
+            try {
+                withContext(Dispatchers.IO) { CipherDeobfuscator.signatureTimestamp() }
+                    ?.also { Timber.tag(logTag).d("Signature timestamp from local player: ${it.sts} (player ${it.playerHash})") }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.tag(logTag).e(e, "Local player STS fetch failed")
+                null
             }
-            val newPipeDeferred = async(Dispatchers.IO) {
-                NewPipeExtractor.getSignatureTimestamp(videoId)
+        val remote =
+            if (local != null) {
+                withTimeoutOrNull(REMOTE_STS_GRACE_MS) { remoteDeferred.await() }
+            } else {
+                remoteDeferred.await()
             }
-            cipherDeferred.await() to newPipeDeferred.await()
+        val remoteError = remote?.exceptionOrNull()
+        if (local == null && remoteError != null) {
+            val isAgeRestricted = remoteError.message?.contains("age-restricted", ignoreCase = true) == true ||
+                remoteError.cause?.message?.contains("age-restricted", ignoreCase = true) == true
+            if (isAgeRestricted) {
+                Timber.tag(TAG).i("Age-restricted detected early via NewPipe: videoId=$videoId")
+            } else {
+                Timber.tag(logTag).e(remoteError, "Failed to get signature timestamp (local and remote)")
+                reportException(remoteError)
+            }
+            return SignatureTimestampResult(null, isAgeRestricted, plan = StsPlan(cipherSts = null, newPipeSts = null))
         }
-        val cipherSts = cipher?.sts
-        return result.fold(
-            onSuccess = { timestamp ->
-                // 해독 서버 시험 중(PipePipeApiGuard)엔 두 해독기 세대가 같을 때만 NewPipe STS 를 낸다. 다르면 서버 해독이
-                // 또 실패했을 때 cipher 로 넘어가지 못하고 yt-dlp 로 떨어지므로, 시험은 세대가 같은 곡에서 한다.
-                val trialMismatch = PipePipeApiGuard.isOnTrial() && cipherSts != null && timestamp != cipherSts
-                val plan =
-                    StsPlan(
-                        cipherSts = cipherSts,
-                        newPipeSts = timestamp.takeUnless { trialMismatch },
-                        cipherPlayerHash = cipher?.playerHash,
-                    )
-                Timber.tag(logTag).d("Signature timestamp resolved: cipher=$cipherSts newpipe=$timestamp -> using ${plan.chosen} (${plan.label})")
-                SignatureTimestampResult(plan.chosen, isAgeRestricted = false, plan = plan)
-            },
-            onFailure = { error ->
-                val isAgeRestricted = error.message?.contains("age-restricted", ignoreCase = true) == true ||
-                    error.cause?.message?.contains("age-restricted", ignoreCase = true) == true
-                when {
-                    isAgeRestricted -> {
-                        Timber.tag(logTag).d("Age-restricted content detected from NewPipe")
-                        Timber.tag(TAG).i("Age-restricted detected early via NewPipe: videoId=$videoId")
-                    }
-                    cipherSts != null -> {
-                        // Non-fatal: the cipher player's STS already covers us, so NewPipe is just
-                        // a fallback here — don't report its failure as an exception (avoids noise).
-                        Timber.tag(logTag).w("NewPipe STS unavailable, using cipher player STS: ${error.message}")
-                    }
-                    else -> {
-                        Timber.tag(logTag).e(error, "Failed to get signature timestamp via NewPipe")
-                        reportException(error)
-                    }
-                }
-                // The cipher player's STS is exactly the one the cipher will decipher with.
-                val plan = StsPlan(cipherSts = cipherSts, newPipeSts = null, cipherPlayerHash = cipher?.playerHash)
-                Timber.tag(logTag).d("Signature timestamp resolved: cipher=$cipherSts (NewPipe failed)")
-                SignatureTimestampResult(plan.chosen, isAgeRestricted, plan = plan)
-            }
-        )
+        val plan = StsPlan(cipherSts = local?.sts, newPipeSts = remote?.getOrNull(), cipherPlayerHash = local?.playerHash)
+        Timber.tag(logTag).d("Signature timestamp resolved: local=${local?.sts} remote=${plan.newPipeSts} -> using ${plan.chosen} (${plan.label})")
+        return SignatureTimestampResult(plan.chosen, isAgeRestricted = false, plan = plan)
     }
+
+    // 원격 STS 조회는 재생 코루틴과 따로 돈다(로컬 STS 가 있으면 끝을 기다리지 않는다)
+    private val remoteStsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private const val REMOTE_STS_GRACE_MS = 300L
 
     /** 해독한 URL 과 그 URL 을 만든 해독기. [nDone] 이면 n 은 이미 변환돼 있어 다시 손대지 않는다. */
     private data class DecodedUrl(
@@ -1149,24 +1131,35 @@ object YTPlayerUtils {
                 if (decoded.decoder == StreamDecoder.NEWPIPE) NParamState.NEWPIPE else NParamState.EXTERNAL
             !needsN -> NParamState.RAW
             else -> {
-                val viaCipher = sts.cipherMatchesSent
+                // 로컬(보낸 STS 의 player): EJS → 자체 cipher. 둘 다 못 하면 같은 세대일 때만 원격(NewPipe).
+                fun changed(candidate: String?): String? =
+                    candidate?.takeIf { StreamUrlParams.get(it, "n").let { n -> n != null && n != originalN } }
+                var how = NParamState.RAW
                 val transformed =
                     try {
-                        if (viaCipher) {
-                            CipherDeobfuscator.transformNParamInUrl(url, sts.cipherPlayerHash)
-                        } else {
-                            NewPipeExtractor.getUrlWithNTransformed(videoId, url) ?: url
+                        var result: String? = null
+                        if (sts.cipherMatchesSent) {
+                            result = changed(EjsDecoder.transformNParamInUrl(url, sts.cipherPlayerHash))
+                                ?.also { how = NParamState.EJS_ONCE }
+                            if (result == null) {
+                                result = changed(CipherDeobfuscator.transformNParamInUrl(url, sts.cipherPlayerHash))
+                                    ?.also { how = NParamState.CIPHER_ONCE }
+                            }
                         }
+                        if (result == null && sts.allowNewPipeSignature) {
+                            result = changed(NewPipeExtractor.getUrlWithNTransformed(videoId, url))
+                                ?.also { how = NParamState.NEWPIPE_ONCE }
+                        }
+                        result
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
                     } catch (e: Exception) {
                         Timber.tag(TAG).e(e, "n-transform failed: ${e.message}")
-                        url
+                        null
                     }
-                val newN = StreamUrlParams.get(transformed, "n")
-                if (newN != null && newN != originalN) {
+                if (transformed != null) {
                     url = transformed
-                    if (viaCipher) NParamState.CIPHER_ONCE else NParamState.NEWPIPE_ONCE
+                    how
                 } else {
                     Timber.tag(TAG).w("n-transform left n unchanged (${decoded.decoder.label}) — using raw n")
                     NParamState.RAW
@@ -1203,27 +1196,28 @@ object YTPlayerUtils {
             return DecodedUrl(format.url!!, StreamDecoder.DIRECT, nDone = false)
         }
 
-        // NewPipe 서명 해독을 먼저 시도 — 최신 추출기가 새 player.js에 가장 잘 대응하고,
-        // 자체 WebView 방식(CipherDeobfuscator)은 실패 시 매번 ~1초를 낭비하므로 폴백으로 내린다.
-        // 인증이 필요 없고 player.js의 cipher 알고리즘만 적용하므로 비공개 트랙에도 안전하다.
-        // 보낸 STS 와 세대가 다른 해독기로는 풀지 않는다(StsPlan).
-        if (sts.allowNewPipeSignature) {
-            NewPipeExtractor.getDecipheredStreamUrl(format, videoId)?.let {
-                Timber.tag(logTag).d("Stream URL obtained via NewPipe deobfuscation (nTransformed=${it.nTransformed})")
-                return DecodedUrl(it.url, StreamDecoder.NEWPIPE, nDone = it.nTransformed)
-            }
-        }
-
-        // Fallback: custom cipher deobfuscation for signatureCipher formats
+        // 서명 해독 순서: EJS(앱 안, 서버 없음) → 자체 cipher(같은 player.js) → PipePipe 원격(NewPipe).
+        // 보낸 STS 와 세대가 다른 해독기로는 풀지 않는다(StsPlan). 모두 player.js 의 알고리즘만 적용하므로
+        // 인증이 필요 없고 비공개 트랙에도 안전하다.
         val signatureCipher = format.signatureCipher ?: format.cipher
         if (sts.allowCipherSignature && !signatureCipher.isNullOrEmpty()) {
-            Timber.tag(logTag).d("NewPipe failed; trying custom cipher deobfuscation")
+            EjsDecoder.deobfuscateStreamUrl(signatureCipher, sts.cipherPlayerHash)?.let {
+                Timber.tag(logTag).d("Stream URL obtained via EJS")
+                return DecodedUrl(it, StreamDecoder.EJS, nDone = false)
+            }
             val customDeobfuscatedUrl = CipherDeobfuscator.deobfuscateStreamUrl(signatureCipher, videoId, sts.cipherPlayerHash)
             if (customDeobfuscatedUrl != null) {
                 Timber.tag(logTag).d("Stream URL obtained via custom cipher deobfuscation")
                 return DecodedUrl(customDeobfuscatedUrl, StreamDecoder.CIPHER, nDone = false)
             }
-            Timber.tag(logTag).d("Custom cipher deobfuscation failed")
+            Timber.tag(logTag).d("Local deobfuscation failed")
+        }
+
+        if (sts.allowNewPipeSignature) {
+            NewPipeExtractor.getDecipheredStreamUrl(format, videoId)?.let {
+                Timber.tag(logTag).d("Stream URL obtained via NewPipe deobfuscation (nTransformed=${it.nTransformed})")
+                return DecodedUrl(it.url, StreamDecoder.NEWPIPE, nDone = it.nTransformed)
+            }
         }
 
         // Skip StreamInfo fallback for age-restricted or private content

@@ -1,0 +1,4 @@
+# 차에 깔린(또는 깔릴) 설치본의 boot/*.java 해시 — 설치 없는 업데이트(PatchBoot)는 이 중 하나와 같은 boot 로 빌드한 패치만 받는다.
+# 패치 만들기(gradlew ptubePatchGmsDebug)는 지금 소스의 해시가 여기 없으면 멈춘다. boot 를 고쳤으면 되돌릴 것 —
+# 새 해시는 그 boot 가 든 전체 APK 를 차에 실제로 깐 뒤에만 더한다(P4.3.0 뒤에는 새로 깔 수 없다).
+5aeb240239dec0c5eb8de9d7e9a5f5eb516903effd3a8919fbd1e5dc64ea93bf  # 2026-11-28 v0.173 차량 시험판(0.1729)부터

@@ -27,6 +27,7 @@ import androidx.core.content.IntentCompat
 import androidx.core.content.pm.PackageInfoCompat
 import com.metrolist.music.R
 import com.metrolist.music.automotive.AutomotiveSettingsActivity
+import com.metrolist.music.boot.PatchBoot
 import com.metrolist.music.constants.CheckForUpdatesKey
 import com.metrolist.music.constants.UpdateNotificationsEnabledKey
 import com.metrolist.music.utils.ReleaseAsset
@@ -58,16 +59,21 @@ import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 /**
- * 앱 안 업데이트. GitHub 공개 릴리즈에서 새 APK 를 받아 크기·SHA-256·패키지·서명을 검사한 뒤,
- * 이 앱이 설치를 허용받았으면 바로 설치하고(PackageInstaller), 아니면 파일 관리자가 보는 Download/PTubeMusic 에 저장한다.
- * 차량용 안드로이드(AOSP CarSettings)에는 앱별 '알 수 없는 앱 설치' 허용 화면이 없어 폴스타4 는 보통 후자다 —
- * 차의 파일 관리자에서 누르면 그 앱이 설치 주체라 지금의 USB 설치와 똑같이 설치된다.
+ * 앱 안 업데이트. GitHub 공개 릴리즈에서 새 판을 받는다. 길은 셋이다.
+ * 1. **앱 안 패치**(설치 없음, boot/PatchBoot · [PatchStager]): 릴리즈에 이 설치본에 맞는 PTube.patch.<태그>.<부트>.bin 이
+ *    있으면 받아서 검사하고 풀어 두었다가 다음 시작 때 올린다. 폴스타 P4.3.0(Android 15)은 사이드로드 설치를 막으므로 그 뒤엔 이것뿐이다.
+ * 2. 설치를 허용받은 기기: 전체 APK 를 바로 설치한다(PackageInstaller).
+ * 3. 그 밖(Android 14 이하): 전체 APK 를 파일 관리자가 보는 Download/PTubeMusic 에 저장한다 — 차의 파일 관리자에서 누르면
+ *    그 앱이 설치 주체라 USB 설치와 똑같이 설치된다.
  *
- * 이 기능이 든 빌드가 사이드로드로 설치하는 마지막 빌드가 될 수 있어, 이후 릴리즈는 아래 약속을 지켜야 받을 수 있다:
- * 저장소 dozyco/PTubeMusic, 태그 v<소수>(예: v0.173), 첨부 이름 PTubeMusic.test.<태그>.apk, versionCode 150 이상, 같은 서명 키.
+ * 이후 릴리즈는 아래 약속을 지켜야 받을 수 있다: 저장소 dozyco/PTubeMusic, 태그 v<소수>(예: v0.173), 첨부 이름
+ * PTubeMusic.test.<태그>.apk(전체) · PTube.patch.<태그>.<부트 해시 8자리>.bin(패치, gradlew ptubePatchGmsDebug), versionCode 150 이상, 같은 서명 키.
  */
 object AppUpdater {
-    enum class Phase { IDLE, CHECKING, UP_TO_DATE, AVAILABLE, DOWNLOADING, VERIFYING, INSTALLING, SAVED, FAILED }
+    enum class Phase { IDLE, CHECKING, UP_TO_DATE, AVAILABLE, DOWNLOADING, VERIFYING, INSTALLING, SAVED, STAGED, FAILED }
+
+    /** 새 판을 어떻게 받나 */
+    enum class Mode { NONE, PATCH, INSTALL, SAVE, UNSUPPORTED }
 
     data class State(
         val phase: Phase = Phase.IDLE,
@@ -79,7 +85,12 @@ object AppUpdater {
         val savedLocation: String? = null,
         // 시스템 설치 확인 창. 앱 화면이 안 보일 때는 백그라운드에서 띄울 수 없어 화면의 버튼으로 다시 연다.
         val pendingConfirm: Intent? = null,
+        val mode: Mode = Mode.NONE,
+        // 이 판의 패치가 예전에 시작하다 실패해 되돌린 적이 있다
+        val patchRejected: Boolean = false,
     )
+
+    private class PatchMissingException : IOException("patch asset not found")
 
     const val ACTION_INSTALL_STATUS = "com.metrolist.music.update.INSTALL_STATUS"
     private const val APK_MIME = "application/vnd.android.package-archive"
@@ -91,6 +102,8 @@ object AppUpdater {
     private const val BACKGROUND_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000L
     private const val BACKGROUND_RETRY_AFTER_FAILURE_MS = 30 * 60 * 1000L
     private const val NOTIFICATION_ID = 1002
+    private const val KEY_PATCH_NOTES = "patch_notes"
+    private const val PATCH_NOTE_KEEP_MS = 7 * 24 * 60 * 60 * 1000L
 
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state.asStateFlow()
@@ -133,57 +146,103 @@ object AppUpdater {
             }
     }
 
-    /** 새 릴리즈가 있으면 받을 차례, 이미 다운로드 폴더에 저장해 둔 것이 있으면(시동을 껐다 켠 경우 등) 설치 안내로. */
+    /**
+     * 새 릴리즈를 어떻게 받을지. 이 설치본에 맞는 패치가 있으면 패치(이미 받아 뒀으면 적용 대기), 없으면 전체 APK —
+     * 바로 설치 / 다운로드 폴더 저장(시동을 껐다 켜 이미 저장해 둔 것이 있으면 설치 안내) / Android 15 이상은 받을 길이 없다.
+     */
     private fun stateFor(
         context: Context,
         release: ReleaseInfo?,
         hasUpdate: Boolean,
+        skipPatch: Boolean = false,
     ): State {
-        val asset = release?.let(Updater::findApkAsset)
-        if (release == null || !hasUpdate || asset == null) return State(Phase.UP_TO_DATE, release)
-        savedDownloadName(context, asset)?.let { savedName ->
-            return State(Phase.SAVED, release, asset, totalBytes = asset.size, savedLocation = "${Environment.DIRECTORY_DOWNLOADS}/$SAVE_FOLDER/$savedName")
+        if (release == null || !hasUpdate) return State(Phase.UP_TO_DATE, release)
+        val tag = release.tagName
+        if (ReleaseVersion.compare(PatchBoot.pendingRelease(context), tag) == 0) return State(Phase.STAGED, release, mode = Mode.PATCH)
+        val patch = if (skipPatch || !PatchStager.isSupported()) null else Updater.findPatchAsset(release)
+        val rejected = patch != null && PatchBoot.isRejected(context, ReleaseVersion.parse(tag)?.toPlainString().orEmpty())
+        if (patch != null && !rejected) return State(Phase.AVAILABLE, release, patch, totalBytes = patch.size, mode = Mode.PATCH)
+        // 여기부터는 패치가 없거나, 있지만 시작하다 실패해 되돌린 판이다 — 설치할 수 있으면 설치, 아니면 패치를 다시 시도하게 둔다
+        val retryPatch = patch?.let { State(Phase.AVAILABLE, release, it, totalBytes = it.size, mode = Mode.PATCH, patchRejected = true) }
+        val apk = Updater.findApkAsset(release) ?: return retryPatch ?: State(Phase.UP_TO_DATE, release)
+        return when {
+            canInstallDirectly(context) -> State(Phase.AVAILABLE, release, apk, totalBytes = apk.size, mode = Mode.INSTALL, patchRejected = rejected)
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM -> {
+                val savedName = savedDownloadName(context, apk)
+                if (savedName != null) {
+                    val location = "${Environment.DIRECTORY_DOWNLOADS}/$SAVE_FOLDER/$savedName"
+                    State(Phase.SAVED, release, apk, totalBytes = apk.size, savedLocation = location, mode = Mode.SAVE)
+                } else {
+                    State(Phase.AVAILABLE, release, apk, totalBytes = apk.size, mode = Mode.SAVE, patchRejected = rejected)
+                }
+            }
+            // Android 15 는 사이드로드 설치를 막는다
+            else -> retryPatch ?: State(Phase.AVAILABLE, release, apk, totalBytes = apk.size, mode = Mode.UNSUPPORTED)
         }
-        return State(Phase.AVAILABLE, release, asset, totalBytes = asset.size)
     }
 
-    /** 내려받기 → 검사 → (허용이 있으면) 바로 설치 / (없으면) 다운로드 폴더에 저장. */
+    /** 내려받기 → 검사 → 패치는 풀어 두기 / 전체 APK 는 (허용이 있으면) 바로 설치, (없으면) 다운로드 폴더에 저장. */
     fun startUpdate(context: Context) {
         val current = _state.value
         val release = current.release ?: return
         val asset = current.asset ?: return
-        if (job?.isActive == true) return
+        if (job?.isActive == true || current.mode == Mode.UNSUPPORTED) return
+        val mode = current.mode
         val appContext = context.applicationContext
-        _state.value = State(Phase.DOWNLOADING, release, asset, totalBytes = asset.size)
+        if (mode == Mode.PATCH && current.patchRejected) PatchBoot.clearRejected(appContext) // 사용자가 다시 시도한다
+        val paused = State(Phase.AVAILABLE, release, asset, totalBytes = asset.size, message = "받기를 멈췄어요. 다시 누르면 이어서 받아요.", mode = mode)
+        _state.value = State(Phase.DOWNLOADING, release, asset, totalBytes = asset.size, mode = mode)
         job =
             scope.launch {
                 try {
-                    val apk = download(appContext, release, asset)
-                    _state.value = State(Phase.VERIFYING, release, asset)
-                    val problem = verify(appContext, apk, asset)
+                    val file = download(appContext, release, asset)
+                    _state.value = State(Phase.VERIFYING, release, asset, mode = mode)
+                    val problem =
+                        checkDownload(file, asset)
+                            ?: if (mode == Mode.PATCH) PatchStager.stage(appContext, file, release.tagName) else verify(appContext, file)
                     if (problem != null) {
-                        apk.delete()
-                        fail(release, asset, problem)
+                        file.delete()
+                        fail(release, asset, problem, mode)
                         return@launch
                     }
-                    if (canInstallDirectly(appContext)) {
-                        installDirect(appContext, apk, release, asset)
-                    } else {
-                        saveForFileManager(appContext, apk, release, asset)
+                    when (mode) {
+                        Mode.PATCH -> {
+                            file.delete()
+                            _state.value = State(Phase.STAGED, release, asset, mode = mode)
+                        }
+                        Mode.INSTALL -> installDirect(appContext, file, release, asset)
+                        else -> saveForFileManager(appContext, file, release, asset)
                     }
                 } catch (e: CancellationException) {
-                    _state.value = State(Phase.AVAILABLE, release, asset, totalBytes = asset.size, message = "받기를 멈췄어요. 다시 누르면 이어서 받아요.")
+                    _state.value = paused
                     throw e
+                } catch (e: PatchMissingException) {
+                    // 예비 경로로 짐작한 패치가 이 릴리즈엔 없다 — 전체 APK 로 받을 수 있는지 다시 본다
+                    _state.value = stateFor(appContext, release, hasUpdate = true, skipPatch = true)
                 } catch (e: Exception) {
                     if (!currentCoroutineContext().isActiveSafe()) {
-                        _state.value = State(Phase.AVAILABLE, release, asset, totalBytes = asset.size, message = "받기를 멈췄어요. 다시 누르면 이어서 받아요.")
+                        _state.value = paused
                         return@launch
                     }
                     Timber.tag(TAG).w(e, "update failed")
-                    fail(release, asset, "업데이트 중 문제가 생겼어요 (${e.message})")
+                    fail(release, asset, "업데이트 중 문제가 생겼어요 (${e.message})", mode)
                 }
             }
     }
+
+    /** 받아 둔 패치를 적용하려고 앱을 다시 시작한다 (음악이 잠시 멈춘다). */
+    fun restartToApply(context: Context) = AppRestart.restart(context)
+
+    /** 다음 시작부터 설치본 그대로 쓴다 (앱 안 업데이트로 받은 판을 내려놓는다). */
+    fun revertToBase(context: Context) {
+        PatchBoot.deactivate(context.applicationContext)
+        Timber.tag(TAG).i("patch deactivated by the user (running %s)", PatchBoot.runningRelease())
+        // 받아 둔 판 없이 '적용 대기' — 다시 시작하면 설치본으로 뜬다
+        _state.value = State(Phase.STAGED, message = "다음에 앱이 시작될 때 기본 설치본(${ReleaseVersion.label(PatchBoot.baseRelease())})으로 돌아가요.")
+    }
+
+    /** 앱 안 업데이트로 받은 판이 돌고 있나 */
+    fun runningPatch(): String = PatchBoot.runningRelease()
 
     private fun kotlin.coroutines.CoroutineContext.isActiveSafe(): Boolean = this[Job]?.isActive != false
 
@@ -204,8 +263,9 @@ object AppUpdater {
         release: ReleaseInfo?,
         asset: ReleaseAsset?,
         message: String,
+        mode: Mode = _state.value.mode,
     ) {
-        _state.value = State(Phase.FAILED, release, asset, totalBytes = asset?.size ?: 0L, message = message)
+        _state.value = State(Phase.FAILED, release, asset, totalBytes = asset?.size ?: 0L, message = message, mode = mode)
         Timber.tag(TAG).w("update failed: %s — %s", release?.tagName, message)
     }
 
@@ -231,6 +291,7 @@ object AppUpdater {
                 downloadOnce(asset, part, release)
                 break
             } catch (e: IOException) {
+                if (e is PatchMissingException) throw e
                 currentCoroutineContext().ensureActive()
                 failuresWithoutProgress = if (part.length() > before) 1 else failuresWithoutProgress + 1
                 if (failuresWithoutProgress >= 3) throw e
@@ -252,7 +313,7 @@ object AppUpdater {
     ) {
         if (asset.size > 0 && part.length() == asset.size) return
         val offset = if (part.exists()) part.length() else 0L
-        openDownload(asset.downloadUrl, offset).use { response ->
+        openDownload(asset.downloadUrl, offset, guessed = asset.guessed && PatchStager.isPatchAssetName(asset.name)).use { response ->
             val append =
                 when (response.code) {
                     206 -> true
@@ -300,6 +361,7 @@ object AppUpdater {
     private fun openDownload(
         url: String,
         offset: Long,
+        guessed: Boolean,
     ): Response {
         var current = url
         repeat(5) {
@@ -312,6 +374,10 @@ object AppUpdater {
                     .build()
             val call = http.newCall(request).also { activeCall = it }
             val response = call.execute()
+            if (response.code == 404 && guessed) {
+                response.close()
+                throw PatchMissingException()
+            }
             if (!response.isRedirect) return response
             val next = response.header("Location")?.let { response.request.url.resolve(it)?.toString() }
             response.close()
@@ -320,17 +386,24 @@ object AppUpdater {
         throw IOException("리다이렉트가 너무 많아요")
     }
 
-    /** 문제가 없으면 null, 있으면 사용자에게 보일 이유. */
+    /** 받은 파일이 릴리즈에 올라간 그 파일인가(크기·SHA-256). 문제가 없으면 null, 있으면 사용자에게 보일 이유. */
+    private fun checkDownload(
+        file: File,
+        asset: ReleaseAsset,
+    ): String? {
+        if (asset.size > 0 && file.length() != asset.size) return "받은 파일 크기가 맞지 않아요. 다시 받아 주세요."
+        asset.sha256?.let { expected ->
+            if (!sha256(file).equals(expected, ignoreCase = true)) return "받은 파일이 손상됐어요(지문 불일치). 다시 받아 주세요."
+        }
+        return null
+    }
+
+    /** 설치할 전체 APK 검사. 문제가 없으면 null, 있으면 사용자에게 보일 이유. */
     @Suppress("DEPRECATION") // 31/32 에서는 int 플래그 판을 쓴다
     private fun verify(
         context: Context,
         apk: File,
-        asset: ReleaseAsset,
     ): String? {
-        if (asset.size > 0 && apk.length() != asset.size) return "받은 파일 크기가 맞지 않아요. 다시 받아 주세요."
-        asset.sha256?.let { expected ->
-            if (!sha256(apk).equals(expected, ignoreCase = true)) return "받은 파일이 손상됐어요(지문 불일치). 다시 받아 주세요."
-        }
         val pm = context.packageManager
         val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
         val archive = pm.getPackageArchiveInfo(apk.absolutePath, flags) ?: return "설치 파일을 읽지 못했어요."
@@ -348,7 +421,7 @@ object AppUpdater {
      * 인증서가 들어 있으면 통과시킨다(안드로이드도 같은 규칙으로 업데이트를 허용한다).
      */
     @Suppress("DEPRECATION")
-    private fun sameSigner(
+    internal fun sameSigner(
         pm: PackageManager,
         packageName: String,
         archive: PackageInfo,
@@ -581,10 +654,40 @@ object AppUpdater {
             .takeIf { it.resolveActivity(context.packageManager) != null }
     }
 
-    /** 앱 시작 때: 이미 설치된 릴리즈의 받은 파일·저장 파일을 지운다(더 새 릴리즈 저장본은 남긴다). */
+    /**
+     * 앱 안 업데이트 안전장치가 내린 결정(시작하다 실패해 되돌림 등). 화면에 보이고 7일 뒤 사라진다.
+     * 한 줄 = "<시각ms> <내용>" (boot/PatchBoot.note). 오류 하나하나의 내용은 로그에만 남긴다.
+     */
+    fun patchNotes(context: Context): List<String> {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val cutoff = System.currentTimeMillis() - PATCH_NOTE_KEEP_MS
+        return prefs
+            .getString(KEY_PATCH_NOTES, null)
+            .orEmpty()
+            .lines()
+            .filter { line -> (line.substringBefore(' ').toLongOrNull() ?: 0L) >= cutoff && !line.contains(" 오류 종료: ") }
+            .map { it.substringAfter(' ') }
+    }
+
+    private fun collectPatchNotes(context: Context) {
+        val fresh = PatchBoot.takeNotes(context).lines().filter { it.isNotBlank() }
+        if (fresh.isEmpty()) return
+        fresh.forEach { Timber.tag(TAG).i("patch note: %s", it) }
+        val decisions = fresh.filterNot { it.contains(" 오류 종료: ") }
+        if (decisions.isEmpty()) return
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val kept = prefs.getString(KEY_PATCH_NOTES, null).orEmpty().lines().filter { it.isNotBlank() }
+        prefs.edit().putString(KEY_PATCH_NOTES, (kept + decisions).takeLast(3).joinToString("\n")).apply()
+    }
+
+    /** 앱 시작 때: 이미 설치된 릴리즈의 받은 파일·저장 파일과 안 쓰는 패치 폴더를 지운다(더 새 릴리즈 저장본은 남긴다). */
     fun cleanup(context: Context) {
         val appContext = context.applicationContext
         scope.launch {
+            runCatching {
+                collectPatchNotes(appContext)
+                PatchBoot.prune(appContext)
+            }.onFailure { Timber.tag(TAG).w(it, "patch cleanup failed") }
             val dir = File(appContext.noBackupFilesDir, "update")
             dir.listFiles()?.forEach { file ->
                 if (!ReleaseVersion.isNewer(tagOfSavedName(file.name.removeSuffix(".part")), Updater.currentRelease)) file.delete()
@@ -618,12 +721,11 @@ object AppUpdater {
             .onSuccess { (release, hasUpdate) ->
                 prefs.edit().putLong(KEY_LAST_BACKGROUND_CHECK, now).apply()
                 if (release == null || !hasUpdate) return@onSuccess
-                if (_state.value.phase in setOf(Phase.IDLE, Phase.UP_TO_DATE, Phase.FAILED)) {
-                    _state.value = stateFor(appContext, release, true)
-                }
+                val fresh = stateFor(appContext, release, true)
+                if (_state.value.phase in setOf(Phase.IDLE, Phase.UP_TO_DATE, Phase.FAILED)) _state.value = fresh
                 if (!appContext.dataStore.get(UpdateNotificationsEnabledKey, true)) return@onSuccess
-                // APK 가 아직 안 붙은 릴리즈는 알리지 않는다(카드에도 받을 것이 없다)
-                if (Updater.findApkAsset(release) == null) return@onSuccess
+                // 받을 파일이 아직 안 붙은 릴리즈·이 차에서 받을 수 없는 릴리즈·이미 받아 둔 릴리즈는 알리지 않는다
+                if (fresh.phase != Phase.AVAILABLE || fresh.mode == Mode.UNSUPPORTED) return@onSuccess
                 if (prefs.getString(KEY_NOTIFIED_TAG, null) != release.tagName && notifyAvailable(appContext, release)) {
                     prefs.edit().putString(KEY_NOTIFIED_TAG, release.tagName).apply()
                 }

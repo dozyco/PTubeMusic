@@ -1,17 +1,32 @@
+import com.android.apksig.ApkSigner
+import com.android.apksig.ApkVerifier
+import com.android.apksig.KeyConfig
+import com.android.build.api.artifact.SingleArtifact
+import com.android.build.api.variant.BuiltArtifactsLoader
+import java.net.URL
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.PrivateKey
+import java.security.cert.X509Certificate
+import java.util.Properties
+import java.util.zip.Deflater
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+import javax.inject.Inject
 import org.gradle.api.DefaultTask
+import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
-
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.TaskAction
 import org.gradle.process.ExecOperations
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
-import java.net.URL
-import java.util.Properties
-import javax.inject.Inject
 
 val localProperties = Properties()
 val localPropertiesFile = rootProject.file("local.properties")
@@ -46,6 +61,22 @@ val ptubeRelease =
             "Car builds (-Parm64Only=true) need a release number: \"-PptubeRelease=0.172\" (test builds: \"-PptubeRelease=dev\")"
         }
         value
+    }
+
+// 설치 없는 업데이트(boot/PatchBoot): 차는 자기 설치본과 같은 boot 소스로 빌드된 패치만 받는다. 그 소스의 해시
+// (파일 이름 순, 줄바꿈은 LF 로 맞춤). 설치본 앱에 BuildConfig.PTUBE_BOOT_HASH 로, 패치 파일 이름·목록에 앞 8자리로 들어간다.
+val ptubeBootHash: String =
+    run {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file("src/main/java/com/metrolist/music/boot")
+            .listFiles { f -> f.isFile && f.name.endsWith(".java") }
+            .orEmpty()
+            .sortedBy { it.name }
+            .forEach { f ->
+                digest.update(f.name.toByteArray(Charsets.UTF_8))
+                digest.update(f.readText(Charsets.UTF_8).replace("\r\n", "\n").toByteArray(Charsets.UTF_8))
+            }
+        digest.digest().joinToString("") { "%02x".format(it) }
     }
 
 plugins {
@@ -112,6 +143,197 @@ abstract class GenerateProtoTask : DefaultTask() {
     }
 }
 
+/**
+ * 리소스 번호 고정 (설치 없는 업데이트). 패치의 리소스는 설치본 위에 겹쳐 올라가므로 같은 이름은 같은 번호여야 한다.
+ * stable-ids/<변형>.txt 를 aapt2 --stable-ids 로 읽고, 이 작업이 AGP 가 --emit-ids 로 쓴 결과에서 새 이름만 덧붙인다
+ * (지운 리소스의 번호도 남아 재사용되지 않는다). 이미 있는 이름의 번호가 바뀌면 빌드를 멈춘다.
+ * **stable-ids/ 는 지우지 말 것** — 새로 만들면 차에 깔린 앱 위에 패치를 올릴 수 없다(앱이 받을 때 번호 검사로 거부한다).
+ * 리소스 링크는 Worker 로 비동기로 돌아서 doLast 가 아니라 따로 둔 작업이다(processXxxResources 의 finalizedBy).
+ */
+abstract class MergeStableIdsTask : DefaultTask() {
+    @get:Internal
+    abstract val emitted: RegularFileProperty
+
+    @get:Internal
+    abstract val stableIds: RegularFileProperty
+
+    @TaskAction
+    fun merge() {
+        val out = emitted.get().asFile
+        if (!out.isFile) throw GradleException("AGP did not write resource ids to $out — update MergeStableIdsTask if AGP moved it")
+        val target = stableIds.get().asFile
+        val have = HashMap<String, String>()
+        if (target.isFile) {
+            target.readLines(Charsets.UTF_8).forEach { line ->
+                val i = line.indexOf(" = ")
+                if (i > 0) have[line.substring(0, i)] = line.substring(i + 3)
+            }
+        }
+        val added = mutableListOf<String>()
+        out.readLines(Charsets.UTF_8).forEach { line ->
+            val i = line.indexOf(" = ")
+            if (i <= 0) return@forEach
+            val name = line.substring(0, i)
+            val id = line.substring(i + 3)
+            val old = have[name]
+            if (old == null) {
+                added += line
+            } else if (old != id) {
+                throw GradleException("Resource id changed: $name $old -> $id (patches could no longer go on top of installed apps)")
+            }
+        }
+        if (added.isNotEmpty()) {
+            target.parentFile.mkdirs()
+            target.appendText(added.joinToString("\n", postfix = "\n"), Charsets.UTF_8)
+            logger.lifecycle("stable-ids: ${added.size} new resource ids added to ${target.name}")
+        }
+    }
+}
+
+/**
+ * 패치 파일 만들기 (설치 없는 업데이트, boot/PatchBoot · update/PatchStager). 빌드한 APK 에서 설치본과 같은 큰 파일
+ * (네이티브 라이브러리, 64KB 이상 Java 리소스)을 빼고 목록(ptube-patch.json)을 넣어 같은 키로 다시 서명한다.
+ * 뺀 파일은 차가 받을 때 자기 설치본에 크기·CRC 까지 같은 것이 있는지 확인한다. -PptubePatchBase=<설치본 APK;…> 를 주면
+ * 그 설치본들과 다른 파일은 빼지 않고 넣는다(바뀐 .so 는 패치 쪽이 먼저 읽힌다). 실행 파일처럼 쓰는 .so(yt-dlp 의 파이썬·ffmpeg)는
+ * 설치본 것만 쓰이므로 다르면 멈춘다.
+ * 결과: build/outputs/ptube-patch/PTube.patch.v<릴리즈>.<부트 해시 8자리>.bin — GitHub 릴리즈에 전체 APK 와 함께 올린다.
+ */
+abstract class PtubePatchTask : DefaultTask() {
+    @get:InputFiles
+    abstract val apkDirectory: DirectoryProperty
+
+    @get:Internal
+    abstract val builtArtifactsLoader: Property<BuiltArtifactsLoader>
+
+    @get:InputFiles
+    abstract val referenceBases: ConfigurableFileCollection
+
+    @get:Input
+    abstract val release: Property<String>
+
+    @get:Input
+    abstract val bootHash: Property<String>
+
+    /** 차에 깔린 설치본들의 부트 해시 (app/boot-hashes.txt). 지금 boot 소스가 여기 없으면 어느 차도 이 패치를 받지 못한다 */
+    @get:InputFile
+    abstract val bootHashes: RegularFileProperty
+
+    @get:Input
+    abstract val variantName: Property<String>
+
+    @get:InputFile
+    abstract val keystore: RegularFileProperty
+
+    @get:Input
+    abstract val storePassword: Property<String>
+
+    @get:Input
+    abstract val keyAlias: Property<String>
+
+    @get:Input
+    abstract val keyPassword: Property<String>
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    private class Entry(val name: String, val size: Long, val crc: Long)
+
+    @TaskAction
+    fun build() {
+        val rel = release.get()
+        if (rel.isEmpty()) throw GradleException("A patch needs a release number: \"-PptubeRelease=0.174\"")
+        val known = bootHashes.get().asFile.readLines().map { it.substringBefore('#').trim() }.filter { it.isNotEmpty() }
+        if (bootHash.get() !in known) {
+            throw GradleException(
+                "boot/*.java differ from every installed base listed in app/boot-hashes.txt — no car could take this patch. " +
+                    "Restore boot/ (git), or add ${bootHash.get()} only after that base build is really installed in cars",
+            )
+        }
+        val apk =
+            builtArtifactsLoader.get().load(apkDirectory.get())?.elements?.singleOrNull()?.outputFile?.let(::File)
+                ?: throw GradleException("Could not find the built APK in ${apkDirectory.get()}")
+        val bases =
+            referenceBases.files.map { f ->
+                ZipFile(f).use { z -> z.entries().asSequence().filter { !it.isDirectory }.associate { it.name to (it.size to it.crc) } }
+            }
+        val execLib = Regex("""lib/[^/]+/(lib(python|ffmpeg|ffprobe|aria2c)[^/]*\.so|[^/]+\.zip\.so)""")
+        val unsigned = File(temporaryDir, "unsigned.apk")
+        val omitted = mutableListOf<Entry>()
+        val includedLibs = mutableListOf<String>()
+        ZipFile(apk).use { zip ->
+            ZipOutputStream(unsigned.outputStream().buffered()).use { out ->
+                out.setLevel(Deflater.BEST_COMPRESSION)
+                for (e in zip.entries().asSequence().filter { !it.isDirectory }) {
+                    val n = e.name
+                    if (n.startsWith("META-INF/") && Regex("""META-INF/([^/]+\.(SF|RSA|DSA|EC)|MANIFEST\.MF)""").matches(n)) continue
+                    if (n == "stamp-cert-sha256" || n == "ptube-patch.json") continue
+                    val essential = n == "AndroidManifest.xml" || n == "resources.arsc" || Regex("""classes\d*\.dex""").matches(n) ||
+                        n.startsWith("res/") || n.startsWith("assets/")
+                    val candidate = !essential && (n.startsWith("lib/") || e.size >= 64 * 1024)
+                    if (candidate) {
+                        val sameInAllBases = bases.all { it[n] == (e.size to e.crc) }
+                        if (sameInAllBases) {
+                            omitted += Entry(n, e.size, e.crc)
+                            continue
+                        }
+                        if (execLib.matches(n)) throw GradleException("$n differs from the installed base — it runs from the installed app only, so a patch cannot change it")
+                        if (n.startsWith("lib/")) includedLibs += n
+                    }
+                    val copy = ZipEntry(n)
+                    if (e.method == ZipEntry.STORED) {
+                        copy.method = ZipEntry.STORED
+                        copy.size = e.size
+                        copy.compressedSize = e.size
+                        copy.crc = e.crc
+                    }
+                    copy.time = 315532800000L // 1980-01-01: 빌드마다 같은 바이트
+                    out.putNextEntry(copy)
+                    zip.getInputStream(e).use { it.copyTo(out) }
+                    out.closeEntry()
+                }
+                val json =
+                    buildString {
+                        append("{\"format\":1,\"release\":\"").append(rel)
+                        append("\",\"boot\":\"").append(bootHash.get())
+                        append("\",\"variant\":\"").append(variantName.get()).append("\",\"omitted\":[")
+                        omitted.forEachIndexed { i, o ->
+                            if (i > 0) append(',')
+                            append("{\"name\":\"").append(o.name.replace("\\", "\\\\").replace("\"", "\\\""))
+                            append("\",\"size\":").append(o.size).append(",\"crc\":").append(o.crc).append('}')
+                        }
+                        append("]}")
+                    }
+                out.putNextEntry(ZipEntry("ptube-patch.json").apply { time = 315532800000L })
+                out.write(json.toByteArray(Charsets.UTF_8))
+                out.closeEntry()
+            }
+        }
+        val store = KeyStore.getInstance(keystore.get().asFile, storePassword.get().toCharArray())
+        val key = store.getKey(keyAlias.get(), keyPassword.get().toCharArray()) as PrivateKey
+        val certs = store.getCertificateChain(keyAlias.get()).map { it as X509Certificate }
+        val dir = outputDir.get().asFile
+        dir.mkdirs()
+        dir.listFiles()?.forEach { it.delete() }
+        val result = File(dir, "PTube.patch.v$rel.${bootHash.get().take(8)}.bin")
+        ApkSigner
+            .Builder(listOf(ApkSigner.SignerConfig.Builder("CERT", KeyConfig.Jca(key), certs).build()))
+            .setInputApk(unsigned)
+            .setOutputApk(result)
+            .setV1SigningEnabled(false)
+            .setV2SigningEnabled(true)
+            .setV3SigningEnabled(true)
+            .build()
+            .sign()
+        val check = ApkVerifier.Builder(result).build().verify()
+        if (!check.isVerified) throw GradleException("Signed patch does not verify: ${check.errors}")
+        logger.lifecycle(
+            "Patch: ${result.name} (${result.length() / 1_048_576} MB, omitted ${omitted.size} files" +
+                (if (bases.isEmpty()) ", no reference base" else ", against ${bases.size} base(s)") +
+                (if (includedLibs.isEmpty()) "" else ", changed libs: ${includedLibs.joinToString()}") + ")",
+        )
+    }
+}
+
 android {
     namespace = "com.metrolist.music"
     compileSdk = 37
@@ -143,6 +365,7 @@ android {
         buildConfigField("String", "ARCHITECTURE", if (arm64Only) "\"arm64-v8a\"" else "\"universal\"")
         buildConfigField("Long", "DISCORD_APP_ID", "1447278780795064401L")
         buildConfigField("String", "PTUBE_RELEASE", "\"$ptubeRelease\"")
+        buildConfigField("String", "PTUBE_BOOT_HASH", "\"$ptubeBootHash\"")
     }
 
     flavorDimensions += listOf("variant")
@@ -282,6 +505,52 @@ android {
     }
 }
 
+// 설치 없는 업데이트: 디버그 변형(차 = gmsDebug, 에뮬 = fossDebug)마다 리소스 번호 고정과 패치 만들기.
+// 패치는 설치본과 같은 키로 서명해야 차가 받는다 — 디버그 서명 설정과 같은 순서로 키를 고른다.
+val patchKeystore: Triple<File, String, Pair<String, String>> =
+    when {
+        workflowDebugKeystoreFile != null -> Triple(workflowDebugKeystoreFile, debugKeystorePassword, debugKeyAlias to debugKeyPassword)
+        persistentDebugKeystoreFile.exists() -> Triple(persistentDebugKeystoreFile, "android", "androiddebugkey" to "android")
+        else -> Triple(file("${System.getProperty("user.home")}/.android/debug.keystore"), "android", "androiddebugkey" to "android")
+    }
+val patchReferenceBases =
+    (findProperty("ptubePatchBase") as? String)
+        ?.split(';')
+        ?.map { it.trim() }
+        ?.filter { it.isNotEmpty() }
+        .orEmpty()
+
+androidComponents {
+    onVariants(selector().withBuildType("debug")) { variant ->
+        val variantName = variant.name
+        val cap = variantName.replaceFirstChar { it.uppercase() }
+        val ids = file("stable-ids/$variantName.txt")
+        if (ids.isFile) variant.androidResources.aaptAdditionalParameters.addAll("--stable-ids", ids.absolutePath)
+        val merge =
+            tasks.register<MergeStableIdsTask>("mergeStableIds$cap") {
+                emitted.set(layout.buildDirectory.file("intermediates/stable_resource_ids_file/$variantName/process${cap}Resources/stableIds.txt"))
+                stableIds.set(ids)
+            }
+        tasks.matching { it.name == "process${cap}Resources" }.configureEach { finalizedBy(merge) }
+        tasks.register<PtubePatchTask>("ptubePatch$cap") {
+            group = "ptube"
+            description = "Builds the in-app patch for $variantName (see PtubePatchTask)"
+            apkDirectory.set(variant.artifacts.get(SingleArtifact.APK))
+            builtArtifactsLoader.set(variant.artifacts.getBuiltArtifactsLoader())
+            referenceBases.from(patchReferenceBases)
+            release.set(ptubeRelease)
+            bootHash.set(ptubeBootHash)
+            bootHashes.set(file("boot-hashes.txt"))
+            this.variantName.set(variantName)
+            keystore.set(patchKeystore.first)
+            storePassword.set(patchKeystore.second)
+            keyAlias.set(patchKeystore.third.first)
+            keyPassword.set(patchKeystore.third.second)
+            outputDir.set(layout.buildDirectory.dir("outputs/ptube-patch/$variantName"))
+        }
+    }
+}
+
 val protocVersion = libs.versions.protobuf.get()
 
 fun getProtocUrl(): String {
@@ -390,7 +659,7 @@ dependencies {
 
     implementation(libs.shimmer)
 
-    implementation("androidx.compose.material:material-icons-extended:1.7.0")
+    implementation("androidx.compose.material:material-icons-extended:1.7.8")
 
     implementation(libs.media3)
     implementation(libs.media3.session)

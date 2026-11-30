@@ -6,6 +6,7 @@
 package com.metrolist.music.utils
 
 import com.metrolist.music.BuildConfig
+import com.metrolist.music.update.PatchStager
 import com.metrolist.music.update.ReleaseVersion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -32,6 +33,8 @@ data class ReleaseAsset(
     val variant: String, // "foss" or "gms"
     // GitHub 가 업로드 때 계산해 둔 SHA-256(소문자 16진수). 예비 경로로 찾은 릴리즈에는 없다.
     val sha256: String? = null,
+    // 예비 경로가 이름 규칙으로 짐작한 첨부(정말 있는지 모른다 — 받기가 404 면 없는 것)
+    val guessed: Boolean = false,
 )
 
 /**
@@ -87,7 +90,7 @@ object Updater {
         for (i in 0 until assetsArray.length()) {
             val asset = assetsArray.getJSONObject(i)
             val name = asset.getString("name")
-            if (!name.endsWith(".apk")) continue
+            if (!name.endsWith(".apk") && !PatchStager.isPatchAssetName(name)) continue
             val digest = asset.text("digest").takeIf { it.startsWith("sha256:") }?.removePrefix("sha256:")
             assets.add(
                 ReleaseAsset(
@@ -142,21 +145,23 @@ object Updater {
             }
         val tag = location.substringAfterLast("/tag/", "").substringBefore('?').ifBlank { throw IOException("태그를 찾지 못함: $location") }
         val apkName = "PTubeMusic.test.$tag.apk"
+        val patchName = PatchStager.assetName(tag)
         return ReleaseInfo(
             tagName = tag,
             versionName = "PTubeMusic.test.$tag",
             description = "",
             releaseDate = "",
             assets =
-                listOf(
+                listOf(apkName, patchName).map { name ->
                     ReleaseAsset(
-                        name = apkName,
-                        downloadUrl = "$RELEASES_PAGE/download/$tag/$apkName",
+                        name = name,
+                        downloadUrl = "$RELEASES_PAGE/download/$tag/$name",
                         size = -1L,
                         architecture = BuildConfig.ARCHITECTURE,
                         variant = if (BuildConfig.CAST_AVAILABLE) "gms" else "foss",
-                    ),
-                ),
+                        guessed = true,
+                    )
+                },
         )
     }
 
@@ -203,10 +208,17 @@ object Updater {
             }
         }
 
-    /** 설치할 APK. 릴리즈에는 차량용(arm64) APK 하나만 올린다. */
-    fun findApkAsset(releaseInfo: ReleaseInfo): ReleaseAsset? =
-        releaseInfo.assets.firstOrNull { it.name.startsWith("PTubeMusic", ignoreCase = true) }
-            ?: releaseInfo.assets.firstOrNull()
+    /** 설치할 APK. 릴리즈에는 차량용(arm64) APK 하나와 앱 안 패치를 올린다. */
+    fun findApkAsset(releaseInfo: ReleaseInfo): ReleaseAsset? {
+        val apks = releaseInfo.assets.filter { it.name.endsWith(".apk") }
+        return apks.firstOrNull { it.name.startsWith("PTubeMusic", ignoreCase = true) } ?: apks.firstOrNull()
+    }
+
+    /** 이 설치본(부트 코드)에 맞는 앱 안 패치. 없으면 null — 그 릴리즈는 설치로만 받는다. */
+    fun findPatchAsset(releaseInfo: ReleaseInfo): ReleaseAsset? {
+        val name = PatchStager.assetName(releaseInfo.tagName)
+        return releaseInfo.assets.firstOrNull { it.name == name }
+    }
 
     /**
      * Get the download URL for the correct app variant

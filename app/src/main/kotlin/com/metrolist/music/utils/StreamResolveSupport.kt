@@ -46,22 +46,24 @@ internal object StreamUrlParams {
 /**
  * /player 에 보낼 서명 타임스탬프(STS)와 해독기 선택. STS 는 YouTube 가 어느 player.js 세대로 서명을 만들지
  * 정하므로, 실제로 서명을 푸는 해독기의 STS 를 보내야 한다(세대가 어긋나면 첫 요청부터 403).
- * NewPipe 가 1순위 해독기라 NewPipe STS 가 있으면 그것을 보내고, 자체 cipher 는 같은 세대일 때만 서명 폴백으로 쓴다.
+ * 로컬 해독기(EJS → 자체 cipher)가 같은 player.js 를 쓰므로 그 player 의 STS 를 보내고, PipePipe 원격 해독(NewPipe)은
+ * 원격 STS 가 같은 세대일 때만 3순위로 쓴다.
  */
 internal data class StsPlan(
+    // 로컬 player.js(EJS·자체 cipher)의 STS
     val cipherSts: Int?,
+    // PipePipe 원격의 STS. 로컬 STS 가 있으면 잠깐만 기다리므로 알지 못할 수 있다.
     val newPipeSts: Int?,
-    // [cipherSts] 를 낸 player.js 해시. 자체 cipher 는 반드시 이 player 로 만든 WebView 로 해독해야 보낸 STS 와 맞는다.
+    // [cipherSts] 를 낸 player.js 해시. 로컬 해독은 반드시 이 player 로 해야 보낸 STS 와 맞는다.
     val cipherPlayerHash: String? = null,
 ) {
-    val chosen: Int? get() = newPipeSts ?: cipherSts
+    val chosen: Int? get() = cipherSts ?: newPipeSts
 
-    /** 보낸 STS 와 자체 cipher 플레이어가 같은 세대인가(둘 다 모르면 어느 쪽이든 시도한다). */
-    val cipherMatchesSent: Boolean
-        get() = (cipherSts != null && (newPipeSts == null || cipherSts == newPipeSts)) ||
-            (cipherSts == null && newPipeSts == null)
+    /** 로컬 해독기를 써도 되는가: 보낸 STS 가 로컬 player 것이거나, 아무 STS 도 모를 때. */
+    val cipherMatchesSent: Boolean get() = cipherSts != null || newPipeSts == null
 
-    val allowNewPipeSignature: Boolean get() = newPipeSts != null || cipherSts == null
+    /** 원격 해독을 써도 되는가: 원격 STS 가 보낸 STS 와 같은 세대이거나, 아무 STS 도 모를 때. */
+    val allowNewPipeSignature: Boolean get() = newPipeSts == chosen
     val allowCipherSignature: Boolean get() = cipherMatchesSent
 
     val label: String
@@ -93,6 +95,7 @@ internal fun canReuseCipherWebView(
 /** 스트림 URL 을 만든 해독 경로. */
 enum class StreamDecoder(val label: String) {
     DIRECT("direct"),
+    EJS("ejs"),
     NEWPIPE("newpipe"),
     CIPHER("cipher"),
     STREAMINFO("streaminfo"),
@@ -102,6 +105,7 @@ enum class StreamDecoder(val label: String) {
 /** URL 의 n 파라미터 상태. 어떤 경우에도 두 번 변환하지 않는다. */
 enum class NParamState(val label: String) {
     NEWPIPE("newpipe"), // NewPipe 가 서명 해독과 함께 변환
+    EJS_ONCE("ejs-once"), // 원본 n 을 EJS 로 한 번 변환
     CIPHER_ONCE("cipher-once"), // 원본 n 을 자체 cipher 로 한 번 변환
     NEWPIPE_ONCE("newpipe-once"), // 원본 n 을 NewPipe 로 한 번 변환(보낸 STS 가 NewPipe 세대일 때)
     EXTERNAL("ext"), // StreamInfo·yt-dlp 가 완성한 URL

@@ -39,7 +39,7 @@ class StreamResolveSupportTest {
     }
 
     @Test
-    fun `newpipe sts is sent and cipher only deciphers the same generation`() {
+    fun `local player sts is sent and the remote decoder only deciphers the same generation`() {
         val same = StsPlan(cipherSts = 20739, newPipeSts = 20739)
         assertEquals(20739, same.chosen)
         assertTrue(same.allowNewPipeSignature)
@@ -47,9 +47,9 @@ class StreamResolveSupportTest {
         assertTrue(same.cipherMatchesSent)
 
         val differ = StsPlan(cipherSts = 20740, newPipeSts = 20739)
-        assertEquals(20739, differ.chosen)
-        assertTrue(differ.allowNewPipeSignature)
-        assertFalse(differ.allowCipherSignature)
+        assertEquals(20740, differ.chosen)
+        assertFalse(differ.allowNewPipeSignature)
+        assertTrue(differ.allowCipherSignature)
 
         val cipherOnly = StsPlan(cipherSts = 20740, newPipeSts = null)
         assertEquals(20740, cipherOnly.chosen)
@@ -62,6 +62,8 @@ class StreamResolveSupportTest {
         assertTrue(none.allowCipherSignature)
 
         val newPipeOnly = StsPlan(cipherSts = null, newPipeSts = 20739)
+        assertEquals(20739, newPipeOnly.chosen)
+        assertTrue(newPipeOnly.allowNewPipeSignature)
         assertFalse(newPipeOnly.allowCipherSignature)
     }
 
